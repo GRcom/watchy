@@ -166,7 +166,10 @@ fn latest_via_api() -> Result<Release, String> {
 /// The latest release through the web pages of github.com (when api.github.com does not answer): the tag from the
 /// redirect of `/releases/latest`, the checksum from `<asset>.sha256` when the release has one.
 fn latest_via_web() -> Result<Release, String> {
-    let url = format!("https://github.com/{REPO}/releases/latest");
+    // github.com keeps serving an old redirect for the bare URL for a while after a release (seen 2026-12-16, despite
+    // `Cache-Control: no-cache`); a changing query string gets the current one
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let url = format!("https://github.com/{REPO}/releases/latest?t={t}");
     let out = run(curl().args(["-o", "NUL", "-w", "%{redirect_url}", &url]))?;
     let tag = update::tag_from_redirect(&String::from_utf8_lossy(&out)).ok_or("на GitHub нет ни одного релиза")?;
     let mut r = update::release_from_tag(&tag);
