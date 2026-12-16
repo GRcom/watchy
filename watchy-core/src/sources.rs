@@ -176,4 +176,24 @@ mod tests {
         assert_eq!(idx.warnings.len(), 1); // the missing folder
         std::fs::remove_dir_all(&t).unwrap();
     }
+
+    #[test]
+    fn example_sites_config() {
+        // examples/sites.json with its paths pointed at examples/projects.json and a missing folder
+        let mut c = crate::config::Config::from_json(include_str!("../../examples/sites.json")).unwrap();
+        assert!(c.numbers.enabled && c.numbers.known_only && c.groups.is_empty());
+        assert_eq!(c.numbers.sources.len(), 2);
+        let ex = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
+        for s in c.numbers.sources.iter_mut() {
+            match s {
+                Source::Json(j) => j.path = ex.join("projects.json").display().to_string(),
+                Source::Folder(f) => *f = ex.join("no-such-folder").display().to_string(),
+            }
+        }
+        let idx = build_index(&c.numbers.sources);
+        assert_eq!(idx.match_title("4711001_Plan.dwg").map(|x| x.0).as_deref(), Some("100200300"));
+        assert_eq!(idx.resolve("ab0002").as_deref(), Some("100200301"));
+        assert_eq!(idx.tag_of("200300400").as_deref(), Some("BETA"));
+        assert_eq!(idx.warnings.len(), 1); // the folder
+    }
 }

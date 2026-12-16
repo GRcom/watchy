@@ -3,8 +3,11 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod chrome;
 mod pickers;
+mod timer;
 mod ui;
+mod update;
 
 use eframe::egui::{self, vec2, Color32, CornerRadius, Margin, RichText};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +16,10 @@ use ui::{hex, hm0, pal, sb, Part};
 use watchy_core::attr::{self, How, Report};
 use watchy_core::config::{self, Config, Group, Rule, RuleKind};
 use watchy_core::filter::Filter;
+use watchy_core::fixes::{self, Fix};
+use watchy_core::focus::{self, Session};
 use watchy_core::numbers::NumberIndex;
+use watchy_core::prefs::{self, Accent, Colors, Prefs, Theme};
 use watchy_core::sources::{self, JsonSource, Source};
 use watchy_core::state;
 use watchy_core::time::{self, Date};
@@ -21,13 +27,7 @@ use watchy_core::{app_label, app_order, default_label, hm, names, paths, win32};
 
 // ---------------- colours and text ----------------
 
-/// Fixed colours of some programs, by exe (a renamed program keeps its colour).
-const APP_FIXED: [(&str, Color32); 8] = [("acad.exe", hex(0xE5484D)), ("excel.exe", hex(0x2FA36B)),
-                                         ("pdfxedit.exe", hex(0xF08C1A)), ("fsviewer.exe", hex(0x3E7BFA)),
-                                         ("chrome.exe", hex(0x4C8DF6)), ("winword.exe", hex(0x2B6CD4)),
-                                         ("telegram.exe", hex(0x27A7E7)), ("code.exe", hex(0x1F8AD2))];
-const APP_MORE: [Color32; 8] = [hex(0x8E5CF7), hex(0x14A5A0), hex(0xE0549B), hex(0xB8860B), hex(0x5B7A99), hex(0x0EA5E9),
-                                hex(0x7C9A2D), hex(0xC2410C)];
+/// Colours a config can give its groups (the config editor); the charts take theirs from `ui::chart`.
 const GROUP_COLORS: [Color32; 10] = [hex(0x3E7BFA), hex(0xE5484D), hex(0x2FA36B), hex(0xF08C1A), hex(0x8E5CF7),
                                      hex(0x14A5A0), hex(0xE0549B), hex(0xB8860B), hex(0x0EA5E9), hex(0x5B7A99)];
 const FALLBACK_COLOR: Color32 = hex(0xA3AAB5);
@@ -36,6 +36,8 @@ const REST_COLOR: Color32 = hex(0x7D8694);
 /// Series names of the charts in group mode besides the groups themselves.
 const REST: &str = "другие группы";
 const OFF_NAME: &str = "другие программы";
+/// Series of the programs with little time in the period (`prefs::rare`), in program mode.
+const RARE: &str = "редкие программы";
 /// Groups shown one by one in the charts; the others are summed as «другие группы».
 const TOP_GROUPS: usize = 8;
 const HINT: &str = "Наведите курсор — подробности. Щелчок выделяет программу или группу, остальные становятся серыми.";
@@ -74,6 +76,24 @@ fn when(ms: i64) -> String {
     if d == time::today() { hhmm(ms) } else { format!("{} {}", dm(d), hhmm(ms)) }
 }
 
+/// «9:30», «09:30», «9.30», «930», «24:00» -> (hours, minutes).
+fn parse_hm(t: &str) -> Option<(u32, u32)> {
+    let t = t.trim().replace(['.', ' '], ":");
+    let (h, m) = match t.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, if m.is_empty() { 0 } else { m.parse::<u32>().ok()? }),
+        None if t.len() >= 3 && t.len() <= 4 => (t[..t.len() - 2].parse().ok()?, t[t.len() - 2..].parse().ok()?),
+        None => (t.parse().ok()?, 0),
+    };
+    (m < 60 && (h < 24 || (h == 24 && m == 0))).then_some((h, m))
+}
+
+/// A status text that reports a failure (shown red with ⚠ in the status bar).
+fn is_error(s: &str) -> bool {
+    let l = s.to_lowercase();
+    ["не удалось", "не сохран", "не отмен", "не измен", "не удал", "нельзя", "не конфиг", "не запуст", "выберите",
+     "ошибк"].iter().any(|x| l.contains(x))
+}
+
 /// «12. 100200300_Musterstadt_Nord» -> «Musterstadt Nord» (folder name without the list number and the group number).
 fn short_name(folder: &str, group: &str) -> String {
     let t = folder.trim();
@@ -89,7 +109,9 @@ fn short_name(folder: &str, group: &str) -> String {
 
 fn how_short(h: How) -> &'static str {
     match h {
+        How::Fix => "правка",
         How::Manual => "текущая группа",
+        How::Focus => "таймер",
         How::FileRule => "правило «файл»",
         How::TitleRule => "правило «заголовок»",
         How::AppRule => "правило «программа»",
@@ -145,14 +167,21 @@ fn name_color(name: &str, palette: &[Color32], taken: &mut BTreeSet<[u8; 3]>) ->
     c
 }
 
-/// Colours of the groups of a config: the colour set in the config, else one by name (in the order of the config).
-fn config_group_colors(groups: &[Group]) -> (BTreeMap<String, Color32>, BTreeSet<[u8; 3]>) {
-    let mut taken: BTreeSet<[u8; 3]> = groups.iter().filter_map(|g| g.color).collect();
+/// The standard colours with the config's own ones (the config editor).
+fn standard_chart() -> ui::Chart {
+    ui::Chart { names: GROUP_COLORS.to_vec(), fixed: Vec::new(), config_colors: true }
+}
+
+/// Colours of the groups of a config: the colour set in the config (when the chart colours allow it), else one by
+/// name (in the order of the config).
+fn config_group_colors(groups: &[Group], ch: &ui::Chart) -> (BTreeMap<String, Color32>, BTreeSet<[u8; 3]>) {
+    let own = |g: &Group| g.color.filter(|_| ch.config_colors);
+    let mut taken: BTreeSet<[u8; 3]> = groups.iter().filter_map(own).collect();
     let mut m = BTreeMap::new();
     for g in groups {
-        let c = match g.color {
+        let c = match own(g) {
             Some([r, gg, b]) => Color32::from_rgb(r, gg, b),
-            None => name_color(&g.name, &GROUP_COLORS, &mut taken),
+            None => name_color(&g.name, &ch.names, &mut taken),
         };
         m.entry(g.name.clone()).or_insert(c);
     }
@@ -167,6 +196,8 @@ struct Series {
     by_group: bool,
     top: Vec<String>,
     fb: String,
+    /// programs summed as «редкие программы» (program mode only)
+    rare: BTreeSet<String>,
 }
 
 impl Series {
@@ -177,7 +208,7 @@ impl Series {
 
     fn key(&self, g: &str, app: &str, how: How) -> String {
         if !self.by_group {
-            app.to_string()
+            if self.rare.contains(app) { RARE.to_string() } else { app.to_string() }
         } else if how == How::Off {
             OFF_NAME.to_string()
         } else if how == How::None {
@@ -311,15 +342,21 @@ enum Tab {
     Groups,
     Days,
     Windows,
+    Focus,
+    Fixes,
     Programs,
     Configs,
     Details,
+    Settings,
 }
 
-const TABS: [(Tab, &str, &str, &str); 7] = [
-    (Tab::Overview, "⌂", "Обзор", "overview"), (Tab::Groups, "◧", "Группы", "groups"), (Tab::Days, "▥", "По дням", "days"),
-    (Tab::Windows, "🗎", "Окна", "windows"), (Tab::Programs, "▣", "Программы", "programs"),
-    (Tab::Configs, "⚙", "Конфиги", "configs"), (Tab::Details, "ⓘ", "Детали", "details"),
+/// (tab, name, key for `WATCHY_TAB`, shown in the simple mode)
+const TABS: [(Tab, &str, &str, bool); 10] = [
+    (Tab::Overview, "Обзор", "overview", true), (Tab::Groups, "Группы", "groups", true),
+    (Tab::Days, "По дням", "days", true), (Tab::Windows, "Окна", "windows", false),
+    (Tab::Focus, "Таймер", "timer", true), (Tab::Fixes, "Правка", "fixes", true),
+    (Tab::Programs, "Программы", "programs", false), (Tab::Configs, "Конфиги", "configs", false),
+    (Tab::Details, "Детали", "details", false), (Tab::Settings, "Настройки", "settings", true),
 ];
 
 struct WinRow {
@@ -361,6 +398,21 @@ enum Act {
     Rename(String, Option<String>),
     StartWatcher,
     ExportCsv,
+    /// open the timer window (or bring it to the front)
+    OpenTimer,
+    /// a new correction of recorded time
+    AddFix(Fix),
+    /// undo the correction with this index in `fixes`
+    RemoveFix(usize),
+    /// timer session (by its start): new group and note
+    EditSession(i64, String, String),
+    DeleteSession(i64),
+    /// close the session editor without saving
+    SessCancel,
+    UpdateCheck,
+    UpdateInstall(watchy_core::update::Release),
+    /// open the new window after an update and close this one
+    Reopen,
 }
 
 struct View {
@@ -411,6 +463,35 @@ struct View {
     status: String,
     acts: Vec<Act>,
     scroll_once: Option<f32>,
+    /// timer sessions (saved ones plus the running one)
+    focus: Vec<Session>,
+    /// the user's corrections of recorded time
+    fixes: Vec<Fix>,
+    /// view settings (`view.txt`) and the theme the window has now
+    view: Prefs,
+    dark: bool,
+    /// «Правка»: the form of a new correction
+    fix_day: Date,
+    fix_day_s: String,
+    fix_from: String,
+    fix_to: String,
+    fix_exe: String,
+    fix_drop: bool,
+    fix_group: String,
+    /// «Правка»: the chosen day as it counts now (built on demand, dropped by every rebuild)
+    fix_report: Option<(Date, Report)>,
+    /// «Таймер»: session being edited (start, group, note) and the one asked to delete
+    sess_edit: Option<(i64, String, String)>,
+    sess_delete: Option<i64>,
+    /// updates from GitHub releases, when the window started, the phase seen last frame, a check asked by the user
+    updater: update::Updater,
+    started: i64,
+    upd_seen: update::Phase,
+    upd_manual: bool,
+    /// close the window next frame (after «Перезапустить»)
+    close_now: bool,
+    /// Windows 11 corners and border of the own frame
+    dwm: chrome::Dwm,
 }
 
 impl View {
@@ -441,10 +522,17 @@ impl View {
             status: if errs.is_empty() { String::new() } else { format!("Не прочитаны: {}", errs.join("; ")) },
             acts: Vec::new(),
             scroll_once: std::env::var("WATCHY_SCROLL").ok().and_then(|x| x.parse().ok()),
+            focus: Vec::new(),
+            fixes: Vec::new(),
+            view: Prefs::load(), dark: false, fix_day: t, fix_day_s: t.dmy(), fix_from: String::new(), fix_to: String::new(),
+            fix_exe: String::new(), fix_drop: false, fix_group: String::new(), fix_report: None, sess_edit: None, sess_delete: None,
+            updater: update::Updater::new(), started: time::now_ms(), upd_seen: update::Phase::Idle, upd_manual: false,
+            close_now: false,
+            dwm: chrome::Dwm::default(),
         };
         // start view for visual checks only: WATCHY_TAB=configs, WATCHY_PRESET=2
         if let Ok(t) = std::env::var("WATCHY_TAB") {
-            if let Some(x) = TABS.iter().find(|x| x.3 == t) {
+            if let Some(x) = TABS.iter().find(|x| x.2 == t) {
                 v.tab = x.0;
             }
         }
@@ -489,30 +577,13 @@ impl View {
         }).max();
         let cfg = self.cfg().clone();
         self.current = state::load_current(&paths::current_file(&cfg.id));
-        let r = attr::build(&recs, &cfg, &self.idx, &self.current, self.from, self.to);
-        // program colours: fixed for the known programs, else by name (they do not move when other programs come)
-        let apps: BTreeSet<String> = r.totals.keys().map(|k| k.2.clone()).collect();
-        let mut taken = BTreeSet::new();
-        self.app_colors.clear();
-        for sg in &r.segs {
-            if let Some(f) = APP_FIXED.iter().find(|f| f.0 == sg.exe) {
-                self.app_colors.entry(sg.app.clone()).or_insert(f.1);
-            }
-        }
-        for a in &apps {
-            if !self.app_colors.contains_key(a) {
-                self.app_colors.insert(a.clone(), name_color(a, &APP_MORE, &mut taken));
-            }
-        }
-        // group colours: the config's groups first (as the editor shows them), then the other groups by name
-        let (mut gc, mut taken) = config_group_colors(&cfg.groups);
-        let others: BTreeSet<String> = r.totals.keys().filter(|k| k.3.grouped() && !gc.contains_key(&k.1))
-            .map(|k| k.1.clone()).collect();
-        for g in others {
-            let c = name_color(&g, &GROUP_COLORS, &mut taken);
-            gc.insert(g, c);
-        }
-        self.group_colors = gc;
+        let timer_on = win32::mutex_exists(win32::TIMER_MUTEX);
+        self.focus = focus::with_running(focus::load(), focus::load_run(), timer_on.then(time::now_ms));
+        self.fixes = fixes::load();
+        self.fix_report = None;
+        let r = attr::build(&recs, &cfg, &self.idx, &self.current, &focus::intervals(&self.focus), &self.fixes, self.from,
+                            self.to);
+        self.recolor(&r);
         for s in &r.segs {
             if !self.known_exes.contains(&s.exe) {
                 self.known_exes.insert(s.exe.clone());
@@ -535,6 +606,34 @@ impl View {
         self.report = Some(r);
         self.built = Instant::now();
         self.rebuild_picks();
+    }
+
+    /// Colours of the programs and groups of a report for the chart colours and theme in use.
+    fn recolor(&mut self, r: &Report) {
+        let ch = ui::chart(self.dark);
+        // program colours: fixed for some programs, else by name (they do not move when other programs come)
+        let apps: BTreeSet<String> = r.totals.keys().map(|k| k.2.clone()).collect();
+        let mut taken = BTreeSet::new();
+        self.app_colors.clear();
+        for sg in &r.segs {
+            if let Some(f) = ch.fixed.iter().find(|f| f.0 == sg.exe) {
+                self.app_colors.entry(sg.app.clone()).or_insert(f.1);
+            }
+        }
+        for a in &apps {
+            if !self.app_colors.contains_key(a) {
+                self.app_colors.insert(a.clone(), name_color(a, &ch.names, &mut taken));
+            }
+        }
+        // group colours: the config's groups first (as the editor shows them), then the other groups by name
+        let (mut gc, mut taken) = config_group_colors(&self.cfg().groups, &ch);
+        let others: BTreeSet<String> = r.totals.keys().filter(|k| k.3.grouped() && !gc.contains_key(&k.1))
+            .map(|k| k.1.clone()).collect();
+        for g in others {
+            let c = name_color(&g, &ch.names, &mut taken);
+            gc.insert(g, c);
+        }
+        self.group_colors = gc;
     }
 
     fn rebuild_picks(&mut self) {
@@ -851,6 +950,71 @@ impl View {
                     };
                 }
                 Act::ExportCsv => self.status = self.export_csv(),
+                Act::OpenTimer => {
+                    if !(win32::mutex_exists(win32::TIMER_MUTEX) && win32::activate(timer::TITLE)) {
+                        let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg("--timer").spawn());
+                        if let Err(e) = r {
+                            self.status = format!("Таймер не запустился: {e}");
+                        }
+                    }
+                }
+                Act::AddFix(f) => {
+                    let mut v = fixes::load();
+                    v.push(f.clone());
+                    self.status = match fixes::save_all(&v) {
+                        Ok(()) => {
+                            self.fix_from.clear();
+                            self.fix_to.clear();
+                            format!("Правка сохранена: {}.", self.fix_text(&f))
+                        }
+                        Err(e) => format!("Правка не сохранена: {e}"),
+                    };
+                    self.rebuild();
+                }
+                Act::RemoveFix(i) => {
+                    let mut v = self.fixes.clone();
+                    if i < v.len() {
+                        let f = v.remove(i);
+                        self.status = match fixes::save_all(&v) {
+                            Ok(()) => format!("Правка отменена: {}.", self.fix_text(&f)),
+                            Err(e) => format!("Правка не отменена: {e}"),
+                        };
+                    }
+                    self.rebuild();
+                }
+                Act::EditSession(start, group, note) => {
+                    let mut v = focus::load();
+                    if let Some(x) = v.iter_mut().find(|x| x.s == start) {
+                        x.group = group.trim().to_string();
+                        x.note = note.trim().to_string();
+                        self.status = match focus::save_all(&v) {
+                            Ok(()) => format!("Сессия {} изменена.", when(start)),
+                            Err(e) => format!("Сессия не изменена: {e}"),
+                        };
+                    }
+                    self.sess_edit = None;
+                    self.rebuild();
+                }
+                Act::SessCancel => self.sess_edit = None,
+                Act::UpdateCheck => {
+                    self.upd_manual = true;
+                    self.updater.check();
+                }
+                Act::UpdateInstall(r) => self.updater.install(r),
+                Act::Reopen => match update::reopen() {
+                    Ok(()) => self.close_now = true,
+                    Err(e) => self.status = format!("Новое окно не открылось: {e}"),
+                },
+                Act::DeleteSession(start) => {
+                    let mut v = focus::load();
+                    v.retain(|x| x.s != start);
+                    self.status = match focus::save_all(&v) {
+                        Ok(()) => format!("Сессия {} удалена.", when(start)),
+                        Err(e) => format!("Сессия не удалена: {e}"),
+                    };
+                    self.sess_delete = None;
+                    self.rebuild();
+                }
                 Act::Rename(exe, name) => {
                     let mut m = names::current();
                     let label = match name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && *n != default_label(&exe)) {
@@ -954,12 +1118,29 @@ impl View {
                 top.push(k.clone());
             }
         }
-        Series { by_group: self.by_group, top, fb }
+        // programs with little time go to «редкие программы»: less than rare_min per day with records (only when at
+        // least two of them; a selected program stays on its own)
+        let mut rare = BTreeSet::new();
+        if let (false, Some(r)) = (self.by_group, &self.report) {
+            let mut per: BTreeMap<&str, i64> = BTreeMap::new();
+            let mut days = BTreeSet::new();
+            for ((d, _, app, _, _), ms) in &r.totals {
+                *per.entry(app.as_str()).or_insert(0) += ms;
+                days.insert(*d);
+            }
+            let totals: Vec<(String, i64)> = per.into_iter().map(|(a, ms)| (a.to_string(), ms)).collect();
+            let keep: Vec<&str> = self.sel.as_deref().into_iter().collect();
+            let v = prefs::rare(&totals, self.view.rare_ms(days.len()), &keep);
+            if v.len() >= 2 {
+                rare = v.into_iter().collect();
+            }
+        }
+        Series { by_group: self.by_group, top, fb, rare }
     }
 
     fn scolor(&self, s: &Series, key: &str) -> Color32 {
         if !s.by_group {
-            return self.acolor(key);
+            return if key == RARE { REST_COLOR } else { self.acolor(key) };
         }
         match key {
             REST => REST_COLOR,
@@ -979,7 +1160,7 @@ impl View {
         let order: Vec<String> = if s.by_group {
             s.top.iter().cloned().chain([REST.to_string(), s.fb.clone(), OFF_NAME.to_string()]).collect()
         } else {
-            self.app_colors.keys().cloned().collect()
+            self.app_colors.keys().cloned().chain([RARE.to_string()]).collect()
         };
         order.into_iter().filter(|k| t.get(k).is_some_and(|v| *v > 0)).map(|k| {
             let c = self.scolor(s, &k);
@@ -1099,17 +1280,33 @@ impl View {
     fn app_rows(&self, ui: &mut egui::Ui, s: &Series, legend: &[(String, Color32)], limit: usize, acts: &mut Vec<Act>) {
         let p = pal(ui);
         let apps = self.per_app();
-        let max = apps.first().map(|x| x.1).unwrap_or(1);
+        let (shown, rare): (Vec<&(String, i64, bool)>, Vec<&(String, i64, bool)>) =
+            apps.iter().partition(|x| !s.rare.contains(&x.0));
+        let rare_ms: i64 = rare.iter().map(|x| x.1).sum();
+        let max = shown.iter().map(|x| x.1).chain([rare_ms]).max().unwrap_or(1);
         let cell = cells(s, self.totals().map(|((_, g, a, h, _), ms)| (a.as_str(), g.as_str(), a.as_str(), *h, *ms)));
-        for (a, _, in_scope) in apps.iter().take(limit) {
+        for (a, _, in_scope) in shown.iter().take(limit) {
             let parts = self.stack(legend, p.card, |k| *cell.get(&(a.as_str(), k.to_string())).unwrap_or(&0));
             let dim = !s.by_group && self.dimmed(a);
             if ui::bar_row(ui, a, if *in_scope { "" } else { OFF_NAME }, "", &parts, max, dim).clicked() {
                 acts.push(Act::Pick(false, Some(a.clone())));
             }
         }
-        if apps.len() > limit {
-            ui.label(RichText::new(format!("и ещё {}", apps.len() - limit)).color(p.weak));
+        if shown.len() > limit {
+            ui.label(RichText::new(format!("и ещё {}", shown.len() - limit)).color(p.weak));
+        }
+        if !rare.is_empty() {
+            let parts = self.stack(legend, p.card, |k| {
+                rare.iter().map(|x| *cell.get(&(x.0.as_str(), k.to_string())).unwrap_or(&0)).sum()
+            });
+            let names: Vec<&str> = rare.iter().map(|x| x.0.as_str()).collect();
+            let sub = if names.len() > 5 { format!("{}…", names[..5].join(", ")) } else { names.join(", ") };
+            let label = format!("Редкие программы ({})", rare.len());
+            let dim = !s.by_group && self.dimmed(RARE);
+            let hint = format!("Меньше {} мин на день с записями. Порог — во вкладке «Настройки».", self.view.rare_min);
+            if ui::bar_row(ui, &label, &sub, "", &parts, max, dim).on_hover_text(hint).clicked() {
+                acts.push(Act::Pick(false, Some(RARE.to_string())));
+            }
         }
     }
 
@@ -1161,72 +1358,185 @@ impl View {
 
     // ---------------- frame ----------------
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
+    /// Tabs of the mode in use (the simple mode shows the main ones only).
+    fn visible(&self, t: Tab) -> bool {
+        self.view.advanced || TABS.iter().any(|x| x.0 == t && x.3)
+    }
+
+    /// Nav row: the name, the page tabs, re-reading the records at the right.
+    /// Nav row = the title bar of the window (own frame, `chrome`): brand, tabs, data time, window buttons.
+    fn nav(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
-        ui.add_space(20.0);
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(9), p.accent);
-            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "◷", ui::font(18.0), p.on_accent);
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("Watchy").font(sb(17.0)).color(p.text));
-                ui.label(RichText::new("учёт времени").font(ui::font(12.0)).color(p.weak));
-            });
-        });
-        ui.add_space(22.0);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        for (t, icon, name, _) in TABS {
-            if ui::nav_item(ui, self.tab == t, icon, name).clicked() {
-                self.acts.push(Act::Tab(t));
+        let mut refresh = false;
+        ui.set_min_height(chrome::BAR_H);
+        let full = ui.max_rect();
+        let bar = egui::Rect::from_min_size(egui::pos2(full.min.x - 16.0, full.min.y),
+                                            vec2(full.width() + 16.0, chrome::BAR_H));
+        chrome::drag_area(ui, bar);
+        let buttons = egui::Rect::from_min_max(egui::pos2(bar.max.x - chrome::BUTTONS_W, bar.min.y), bar.max);
+        let rest = egui::Rect::from_min_max(egui::pos2(full.min.x, bar.min.y), egui::pos2(buttons.min.x - 8.0, bar.max.y));
+        let row = egui::UiBuilder::new().max_rect(rest).layout(egui::Layout::left_to_right(egui::Align::Center));
+        ui.scope_builder(row, |ui| {
+            // tabs that do not fit (large text, narrow window) are cut here, never drawn over the window buttons
+            let clip = rest.intersect(ui.clip_rect());
+            ui.set_clip_rect(clip);
+            // brand painted, not a label: a selectable label would catch the drag that moves the window
+            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(6), p.accent);
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "◷", ui::font(14.0), p.on_accent);
+            let g = ui.painter().layout_no_wrap("Watchy".into(), sb(13.5), p.text);
+            let (r, _) = ui.allocate_exact_size(g.size(), egui::Sense::hover());
+            ui.painter().galley(r.min, g, p.text);
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            // tabs that do not fit (large text, narrow window) go into «Ещё»
+            let shown: Vec<(Tab, &str)> = TABS.iter().filter(|t| self.visible(t.0)).map(|t| (t.0, t.1)).collect();
+            let width = |ui: &egui::Ui, s: &str| ui.painter().layout_no_wrap(s.to_string(), sb(14.0), p.text).size().x + 22.0;
+            let mut room = rest.max.x - ui.cursor().min.x;
+            if self.timed() {
+                room -= ui.painter().layout_no_wrap("данные на 00:00".into(), ui::font(12.0), p.faint).size().x + 52.0;
             }
-        }
-        ui.spacing_mut().item_spacing.y = 6.0;
-        ui.add_space(20.0);
-        if self.timed() {
-            ui::caption(ui, "Конфиг");
-            let mut sel = self.active;
-            let w = ui.available_width();
-            egui::ComboBox::from_id_salt("config").width(w).selected_text(self.cfg().name.clone())
-                .show_ui(ui, |ui| {
-                    for (i, c) in self.configs.iter().enumerate() {
-                        ui.selectable_value(&mut sel, i, c.name.as_str());
+            let mut fit = shown.len();
+            if shown.iter().map(|t| width(ui, t.1)).sum::<f32>() > room {
+                room -= width(ui, "Настройки ▾");
+                let mut used = 0.0;
+                fit = shown.iter().take_while(|t| {
+                    used += width(ui, t.1);
+                    used <= room
+                }).count();
+            }
+            for &(t, name) in &shown[..fit] {
+                if ui::tab(ui, self.tab == t, name).clicked() {
+                    self.acts.push(Act::Tab(t));
+                }
+            }
+            if fit < shown.len() {
+                let more = &shown[fit..];
+                let cur = more.iter().find(|t| t.0 == self.tab).map(|t| t.1);
+                let btn = ui::tab(ui, cur.is_some(), &format!("{} ▾", cur.unwrap_or("Ещё")))
+                    .on_hover_text("Вкладки, которым не хватило места в строке");
+                egui::Popup::menu(&btn).show(|ui| {
+                    for &(t, name) in more {
+                        if ui.selectable_label(self.tab == t, name).clicked() {
+                            self.acts.push(Act::Tab(t));
+                            ui.close();
+                        }
                     }
                 });
-            if sel != self.active {
-                self.acts.push(Act::Activate(sel));
             }
-            ui.add_space(10.0);
-            self.current_card(ui);
-        } else if let Some((since, g)) = state::current_now(&self.current) {
-            // tabs without time: only show that a current group is on, nothing to click
-            ui.label(RichText::new(format!("Текущая группа: {g}, с {}", when(since))).font(ui::font(12.5)).color(p.accent));
-        }
-        let mut refresh = false;
-        let timed = self.timed();
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(16.0);
-            if timed {
-                let hint = format!("Окно обновляется само каждые {REFRESH_S} с, если в периоде есть сегодняшний день.");
-                let at = time::clock(time::now_ms() - self.built.elapsed().as_millis() as i64);
-                ui.horizontal(|ui| {
-                    refresh = ui::link(ui, "↻ Обновить").on_hover_text(hint).clicked();
-                    ui.label(RichText::new(format!("данные на {}", &at[..5])).font(ui::font(12.0)).color(p.weak));
+            if self.timed() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let hint = format!("Перечитать записи. Окно обновляется само каждые {REFRESH_S} с, если в периоде \
+                                        есть сегодняшний день.");
+                    refresh = ui::ghost(ui, "↻", &hint).clicked();
+                    let at = time::clock(time::now_ms() - self.built.elapsed().as_millis() as i64);
+                    ui.add(egui::Label::new(RichText::new(format!("данные на {}", &at[..5])).font(ui::font(12.0))
+                        .color(p.faint)).selectable(false));
                 });
             }
-            if let Some(t) = self.last_rec {
-                ui.label(RichText::new(format!("последняя запись {}", when(t))).font(ui::font(12.0)).color(p.weak));
-            }
-            let running = win32::mutex_exists(win32::WATCHER_MUTEX);
-            let (fg, bg, text) = if running { (p.ok, p.ok.gamma_multiply(0.14), "● Запись идёт") }
-                                 else { (p.bad, p.bad.gamma_multiply(0.14), "● Watcher не запущен") };
-            ui::chip(ui, text, fg, bg);
         });
+        chrome::window_buttons(ui, buttons);
         if refresh {
             self.rebuild();
         }
+    }
+
+    /// Status bar: version, watcher, last record, mode; the last notice (✓ or ⚠ with its text).
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let running = win32::mutex_exists(win32::WATCHER_MUTEX);
+        ui.horizontal(|ui| {
+            ui.set_min_height(34.0);
+            ui::chip(ui, concat!("Watchy ", env!("CARGO_PKG_VERSION")), p.weak, p.track);
+            ui.add_space(6.0);
+            let (c, text) = if running { (p.ok, "Запись идёт") } else { (p.bad, "Watcher не запущен") };
+            ui::dot(ui, c);
+            ui.label(RichText::new(text).font(ui::font(12.0)).color(p.text));
+            if !running && ui::ghost(ui, "Запустить", "Запустить watchy-watcher.exe из папки программы").clicked() {
+                self.acts.push(Act::StartWatcher);
+            }
+            if let Some(t) = self.last_rec {
+                ui.label(RichText::new(format!("· последняя запись {}", when(t))).font(ui::font(12.0)).color(p.faint));
+            }
+            ui.label(RichText::new(if self.view.advanced { "· расширенный режим" } else { "· простой режим" })
+                .font(ui::font(12.0)).color(p.faint));
+            match self.updater.phase() {
+                update::Phase::Found(r) => {
+                    ui.add_space(8.0);
+                    ui::chip(ui, &format!("Есть версия {}", r.tag.trim_start_matches('v')), p.accent, p.accent_soft);
+                    if ui::ghost(ui, "Обновить", "Скачать и установить новую версию с GitHub").clicked() {
+                        self.acts.push(Act::UpdateInstall(r));
+                    }
+                }
+                update::Phase::Installing(t) => {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("обновляю до {}…", t.trim_start_matches('v'))).font(ui::font(12.0))
+                        .color(p.faint));
+                }
+                update::Phase::Installed(t, _) => {
+                    ui.add_space(8.0);
+                    ui::chip(ui, &format!("Установлена {}", t.trim_start_matches('v')), p.ok, p.track);
+                    if ui::ghost(ui, "Перезапустить", "Открыть новую версию окна и закрыть эту").clicked() {
+                        self.acts.push(Act::Reopen);
+                    }
+                }
+                _ => {}
+            }
+            if !self.status.is_empty() {
+                ui.add_space(10.0);
+                let err = is_error(&self.status);
+                let (icon, c) = if err { ("⚠", p.bad) } else { ("✓", p.ok) };
+                ui.label(RichText::new(icon).color(c));
+                let w = (ui.available_width() - 34.0).max(60.0);
+                ui.allocate_ui_with_layout(vec2(w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_max_width(w);
+                    ui.add(egui::Label::new(RichText::new(&self.status).font(ui::font(12.0))
+                        .color(if err { p.bad } else { p.weak })).truncate()).on_hover_text(&self.status);
+                });
+                if ui::ghost(ui, "×", "Скрыть сообщение").clicked() {
+                    self.status.clear();
+                }
+            }
+        });
+    }
+
+    /// Right rail of the pages with time: the current group, the timer of today, the config (advanced mode).
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        egui::ScrollArea::vertical().id_salt("rail").auto_shrink(false).show(ui, |ui| {
+            ui.add_space(8.0);
+            self.current_card(ui);
+            ui.add_space(8.0);
+            let st = focus::Settings::load();
+            let (_, now) = focus::goals(&self.focus, &st, time::today());
+            let open = win32::mutex_exists(win32::TIMER_MUTEX);
+            ui::card_with(ui, 14, |ui| {
+                ui::caption(ui, "Таймер");
+                ui.label(RichText::new(format!("{} из {}", now.done, now.goal)).font(sb(20.0)).color(p.text));
+                ui.label(RichText::new("полных сессий сегодня, цель дня").font(ui::font(12.0)).color(p.faint));
+                ui.add_space(4.0);
+                if ui::secondary(ui, if open { "Показать таймер" } else { "Открыть таймер" }).clicked() {
+                    self.acts.push(Act::OpenTimer);
+                }
+            });
+            if self.view.advanced {
+                ui.add_space(8.0);
+                ui::card_with(ui, 14, |ui| {
+                    ui::caption(ui, "Конфиг");
+                    let mut sel = self.active;
+                    let w = ui.available_width();
+                    egui::ComboBox::from_id_salt("config").width(w).selected_text(self.cfg().name.clone())
+                        .show_ui(ui, |ui| {
+                            for (i, c) in self.configs.iter().enumerate() {
+                                ui.selectable_value(&mut sel, i, c.name.as_str());
+                            }
+                        });
+                    if sel != self.active {
+                        self.acts.push(Act::Activate(sel));
+                    }
+                });
+            }
+        });
     }
 
     fn current_card(&mut self, ui: &mut egui::Ui) {
@@ -1265,26 +1575,22 @@ impl View {
         });
     }
 
-    /// Tabs that show time of a period in one config (the others hide the period and the config choice).
+    /// Tabs that show time of a period in one config (the others hide the period, the rail and the config choice).
     fn timed(&self) -> bool {
-        !matches!(self.tab, Tab::Programs | Tab::Configs)
+        !matches!(self.tab, Tab::Programs | Tab::Configs | Tab::Settings | Tab::Fixes)
     }
 
+    /// Period row of the pages with time: the selection chips and the dates, then the presets.
     fn header(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
-        let timed = self.timed();
-        let name = TABS.iter().find(|t| t.0 == self.tab).map(|t| t.2).unwrap_or("");
-        ui.add_space(18.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(name).font(sb(24.0)).color(p.text));
-            if !timed {
-                return;
-            }
+            ui::caption(ui, "Период");
             if self.from == self.to {
-                ui.label(RichText::new(WD[self.from.weekday() as usize]).font(ui::font(14.0)).color(p.weak));
+                ui.label(RichText::new(day_name(self.from)).font(ui::font(12.5)).color(p.weak));
             }
             if let Some(d) = self.day {
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 if ui::focus_chip(ui, &day_name(d), p.accent).clicked() {
                     self.acts.push(Act::Day(None));
                 }
@@ -1296,7 +1602,7 @@ impl View {
                     self.acts.push(Act::Pick(self.by_group, None));
                 }
             }
-            // date range at the right end of the title row
+            // date range at the right end of the row
             ui.add_space((ui.available_width() - 330.0).max(8.0));
             let range = (self.from, self.to);
             ui.label(RichText::new("с").color(p.weak));
@@ -1309,20 +1615,9 @@ impl View {
                 self.acts.push(Act::Period(self.from.min(b), b));
             }
         });
-        if timed {
-            ui.add_space(6.0);
-            if let Some(i) = ui::segmented(ui, &PRESETS, self.preset) {
-                self.acts.push(Act::Preset(i));
-            }
-        }
-        if !self.status.is_empty() {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.status).font(ui::font(12.5)).color(p.accent));
-                if ui::link(ui, "×").clicked() {
-                    self.status.clear();
-                }
-            });
+        ui.add_space(6.0);
+        if let Some(i) = ui::segmented(ui, &PRESETS, self.preset) {
+            self.acts.push(Act::Preset(i));
         }
         ui.add_space(10.0);
     }
@@ -1354,7 +1649,7 @@ impl View {
         ui.columns(4, |c| {
             ui::tile(&mut c[0], "Всего", &hm0(all), &format!("{ndays} {}", plural(ndays, ["день", "дня", "дней"])), p.accent);
             ui::tile(&mut c[1], "В группах", &hm0(grouped), &format!("{n} {}", plural(n, ["группа", "группы", "групп"])),
-                     GROUP_COLORS[2]);
+                     p.ok);
             ui::tile(&mut c[2], &cfg.fallback, &hm0(none_ms), "ни одно правило не подошло", FALLBACK_COLOR);
             if cfg.scope.is_empty() {
                 let na = apps_t.len();
@@ -1398,14 +1693,16 @@ impl View {
                 self.on_click(click, &mut acts);
             });
         }
-        ui.add_space(12.0);
-        ui::card(ui, |ui| {
-            ui::card_head(ui, &self.for_day("По часам"), if day_scale { "Сколько минут каждого часа было занято." }
-                                                        else { "Сумма за все дни периода по часам суток." });
-            let click = ui::columns(ui, &self.hour_cols(&s, &legend, p.card), 210.0,
-                                    if day_scale { 3_600_000 } else { 60_000 }, false);
-            self.on_click(click, &mut acts);
-        });
+        if self.view.advanced {
+            ui.add_space(12.0);
+            ui::card(ui, |ui| {
+                ui::card_head(ui, &self.for_day("По часам"), if day_scale { "Сколько минут каждого часа было занято." }
+                                                            else { "Сумма за все дни периода по часам суток." });
+                let click = ui::columns(ui, &self.hour_cols(&s, &legend, p.card), 210.0,
+                                        if day_scale { 3_600_000 } else { 60_000 }, false);
+                self.on_click(click, &mut acts);
+            });
+        }
         ui.add_space(12.0);
         ui.columns(2, |c| {
             ui::card(&mut c[0], |ui| {
@@ -1547,7 +1844,8 @@ impl View {
                         if row.group == fb {
                             ui.label(RichText::new(&fb).color(p.weak));
                         } else {
-                            let (fg, bg) = if matches!(row.how, How::Manual | How::FileRule | How::TitleRule | How::AppRule)
+                            let (fg, bg) = if matches!(row.how, How::Fix | How::Manual | How::Focus | How::FileRule | How::TitleRule
+                                                                | How::AppRule)
                                            { (p.accent, p.accent_soft) } else { (p.text, p.track) };
                             ui::chip(ui, &row.group, fg, bg);
                             ui.label(RichText::new(how_short(row.how)).font(ui::font(12.0)).color(p.weak));
@@ -1833,7 +2131,7 @@ impl View {
             ui.add_space(4.0);
             let mut del_group = None;
             let mut move_group: Option<(usize, bool)> = None;
-            let auto = config_group_colors(&d.groups).0;
+            let auto = config_group_colors(&d.groups, &standard_chart()).0;
             let n = d.groups.len();
             for (gi, g) in d.groups.iter_mut().enumerate() {
                 ui::panel(ui, |ui| {
@@ -2026,11 +2324,488 @@ impl View {
         });
     }
 
+    /// «18.11 чт 09:00–10:30, все программы → 100200300»
+    fn fix_text(&self, f: &Fix) -> String {
+        let d = time::local_date(f.s);
+        let end = if time::local_date(f.e - 1) == d && f.e == time::local_midnight(d.add_days(1)) { "24:00".to_string() }
+                  else { hhmm(f.e) };
+        let what = if f.exe.is_empty() { "все программы".to_string() } else { app_label(&f.exe) };
+        let to = if f.drops() { "не учитывается".to_string() } else { format!("→ {}", f.group) };
+        format!("{} {}–{end}, {what} {to}", day_name(d), hhmm(f.s))
+    }
+
+    /// The span of the form: (start, end) in ms, or what is wrong.
+    fn fix_span(&self) -> Result<(i64, i64), &'static str> {
+        let d = self.fix_day;
+        let at = |t: &str| parse_hm(t).map(|(h, m)| if h == 24 { time::local_midnight(d.add_days(1)) }
+                                                    else { time::local_ms(d, h, m, 0) });
+        match (at(&self.fix_from), at(&self.fix_to)) {
+            (Some(s), Some(e)) if e > s => Ok((s, e)),
+            (Some(_), Some(_)) => Err("Конец промежутка должен быть позже начала."),
+            _ => Err("Введите начало и конец, например 09:00 и 10:30."),
+        }
+    }
+
+    fn tab_settings(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut v = self.view;
+        let dark = self.dark;
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Режим", "");
+            ui::setting_row(ui, "Расширенный режим",
+                            "Все вкладки и настройки: окна, программы, конфиги, детали, график по часам, выбор конфига. \
+                             Выключено — только главное.", |ui| {
+                ui::toggle(ui, &mut v.advanced);
+            });
+        });
+        ui.add_space(12.0);
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Вид", "Меняется сразу, здесь и в окне таймера.");
+            ui::setting_row(ui, "Тема", "«Как в Windows» следует за светлой или тёмной темой системы.", |ui| {
+                let labels = Theme::ALL.map(|t| t.label());
+                if let Some(i) = ui::segmented(ui, &labels, Theme::ALL.iter().position(|t| *t == v.theme)) {
+                    v.theme = Theme::ALL[i];
+                }
+            });
+            ui::hline(ui);
+            ui::setting_row(ui, "Акцент", v.accent.label(), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for a in Accent::ALL.iter().rev() {
+                    if ui::color_choice(ui, ui::accent_color(*a, dark), v.accent == *a, a.label()).clicked() {
+                        v.accent = *a;
+                    }
+                }
+            });
+            ui::hline(ui);
+            ui::setting_row(ui, "Размер текста", "Крупнее текст и кнопки: для слабого зрения или большого экрана вдали.", |ui| {
+                let labels: Vec<String> = prefs::TEXT_SIZES.iter().map(|t| format!("{t} %")).collect();
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                if let Some(i) = ui::segmented(ui, &refs, prefs::TEXT_SIZES.iter().position(|t| *t == v.text)) {
+                    v.text = prefs::TEXT_SIZES[i];
+                }
+            });
+            ui::hline(ui);
+            ui::setting_row(ui, "Высокий контраст", "Чёрный или белый фон, яркий текст и чёткие рамки.", |ui| {
+                ui::toggle(ui, &mut v.contrast);
+            });
+            ui::hline(ui);
+            ui::setting_row(ui, "Без анимации", "Переключатели и панели меняются сразу, без движения.", |ui| {
+                ui::toggle(ui, &mut v.still);
+            });
+        });
+        ui.add_space(12.0);
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Цвета графиков", "Цвет никогда не единственный признак: каждая программа и группа подписана в \
+                                                 легенде и в подсказке при наведении.");
+            let sub = match v.colors {
+                Colors::Standard => "Яркие цвета; у AutoCAD, Excel и ещё нескольких программ свой цвет.",
+                Colors::Safe => "Набор Окабе — Ито: различим при красно-зелёном и сине-жёлтом дальтонизме. Цвета групп \
+                                 из конфигов не используются.",
+                Colors::Mono => "Оттенки акцента: различаются светлотой, подходят и без цветового зрения.",
+            };
+            ui::setting_row(ui, "Набор цветов", sub, |ui| {
+                let labels = Colors::ALL.map(|c| c.label());
+                if let Some(i) = ui::segmented(ui, &labels, Colors::ALL.iter().position(|c| *c == v.colors)) {
+                    v.colors = Colors::ALL[i];
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, c) in ui::chart(dark).names.iter().take(8).enumerate() {
+                    ui::dot(ui, *c);
+                    ui.label(RichText::new(format!("Группа {}", i + 1)).font(ui::font(12.0)).color(p.weak));
+                    ui.add_space(8.0);
+                }
+            });
+        });
+        ui.add_space(12.0);
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Списки программ", "");
+            ui::setting_row(ui, "Редкие программы",
+                            "Программа, у которой за период меньше этого времени на каждый день с записями, идёт в одну \
+                             строку «Редкие программы». За неделю с пятью днями записей при 10 мин — меньше 50 мин. \
+                             0 — показывать все.", |ui| {
+                ui.add(egui::DragValue::new(&mut v.rare_min).range(0..=240).suffix(" мин в день"));
+            });
+        });
+        ui.add_space(12.0);
+        let mut acts = Vec::new();
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Обновления", &format!("Установлена версия {}. Новые версии берутся из релизов GitHub ({}).",
+                                                     env!("CARGO_PKG_VERSION"), watchy_core::update::REPO));
+            let sub = match v.updates {
+                prefs::Updates::Auto => "Новая версия скачивается и ставится сама; окно попросит перезапуск.",
+                prefs::Updates::Ask => "Новая версия показывается внизу окна с кнопкой «Обновить».",
+                prefs::Updates::Off => "Watchy не обращается к GitHub.",
+            };
+            ui::setting_row(ui, "Новые версии", sub, |ui| {
+                let labels = prefs::Updates::ALL.map(|u| u.label());
+                if let Some(i) = ui::segmented(ui, &labels, prefs::Updates::ALL.iter().position(|u| *u == v.updates)) {
+                    v.updates = prefs::Updates::ALL[i];
+                }
+            });
+            ui.add_space(6.0);
+            let ph = self.updater.phase();
+            ui.horizontal(|ui| {
+                let busy = matches!(ph, update::Phase::Checking | update::Phase::Installing(_));
+                if ui.add_enabled(!busy, egui::Button::new("Проверить сейчас")).on_disabled_hover_text("Проверка уже идёт")
+                    .clicked() {
+                    acts.push(Act::UpdateCheck);
+                }
+                let (text, c) = match &ph {
+                    update::Phase::Idle => ("Ещё не проверялось.".to_string(), p.faint),
+                    update::Phase::Checking => ("Проверяю…".to_string(), p.faint),
+                    update::Phase::UpToDate(t) => (format!("Установлена последняя версия (проверено {}).", when(*t)), p.weak),
+                    update::Phase::Found(r) => (format!("Есть версия {}.", r.tag.trim_start_matches('v')), p.accent),
+                    update::Phase::Installing(t) => (format!("Ставлю {}…", t.trim_start_matches('v')), p.faint),
+                    update::Phase::Installed(t, w) => (format!("Установлена {}: {w}.", t.trim_start_matches('v')), p.ok),
+                    update::Phase::Failed(e) => (e.clone(), p.bad),
+                };
+                ui.label(RichText::new(text).font(ui::font(12.5)).color(c));
+            });
+            if let update::Phase::Found(r) = &ph {
+                if !r.notes.trim().is_empty() {
+                    ui.add_space(4.0);
+                    let notes: String = r.notes.lines().take(12).collect::<Vec<_>>().join("\n");
+                    ui.label(RichText::new(notes).font(ui::font(12.5)).color(p.weak));
+                }
+                if ui::primary(ui, "Обновить").clicked() {
+                    acts.push(Act::UpdateInstall(r.clone()));
+                }
+            }
+            if let Err(e) = update::install_dir() {
+                ui.label(RichText::new(format!("Обновление не работает здесь: {e}.")).font(ui::font(12.0)).color(p.faint));
+            }
+        });
+        self.acts.extend(acts);
+        ui.add_space(12.0);
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Где лежат данные", "");
+            ui.label(RichText::new(format!("Записи, конфиги и настройки: {}", paths::data_dir().display()))
+                .font(ui::font(12.5)).color(p.weak));
+        });
+        if v != self.view {
+            ui::apply(ui.ctx(), &v);
+            let mode = v.advanced != self.view.advanced;
+            self.view = v;
+            self.status = match v.save() {
+                Ok(()) if mode && v.advanced => "Включён расширенный режим: все вкладки и настройки.".into(),
+                Ok(()) if mode => "Включён простой режим: только главные вкладки.".into(),
+                Ok(()) => "Настройки вида сохранены.".into(),
+                Err(e) => format!("Настройки не сохранены: {e}"),
+            };
+            if let Some(r) = self.report.take() {
+                self.recolor(&r);
+                self.report = Some(r);
+            }
+        }
+    }
+
+    fn tab_fixes(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let d = self.fix_day;
+        if self.fix_report.as_ref().map(|x| x.0) != Some(d) {
+            let recs = watchy_core::logfmt::read_range(&paths::log_dir(), d, d);
+            let cfg = self.cfg().clone();
+            let r = attr::build(&recs, &cfg, &self.idx, &self.current, &focus::intervals(&self.focus), &self.fixes, d, d);
+            self.fix_report = Some((d, r));
+        }
+        let segs: Vec<attr::Seg> = self.fix_report.as_ref().map(|x| x.1.segs.clone()).unwrap_or_default();
+        let few = self.cfg().groups.len();
+        let today = time::today();
+        let mut acts = Vec::new();
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Новая правка", "Время за промежуток идёт в другую группу или не учитывается совсем. Записи \
+                                               watcher не меняются: правку можно отменить ниже.");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("День").color(p.weak));
+                if let Some(x) = pickers::date_field(ui, "fix_day", &mut self.fix_day_s, self.fix_day,
+                                                     (first_log_date().min(today), today)) {
+                    self.fix_day = x;
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("с").color(p.weak));
+                ui.add(ui::text_edit(&mut self.fix_from, 60.0, "чч:мм"));
+                ui.label(RichText::new("по").color(p.weak));
+                ui.add(ui::text_edit(&mut self.fix_to, 60.0, "чч:мм"));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Программа").color(p.weak));
+                let mut exes: Vec<(String, String)> = segs.iter().map(|g| (g.exe.clone(), g.app.clone())).collect();
+                exes.sort_by_key(|x| x.1.to_lowercase());
+                exes.dedup();
+                let shown = if self.fix_exe.is_empty() { "Все программы".to_string() } else { app_label(&self.fix_exe) };
+                egui::ComboBox::from_id_salt("fix_exe").width(170.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.fix_exe, String::new(), "Все программы");
+                    for (exe, app) in &exes {
+                        ui.selectable_value(&mut self.fix_exe, exe.clone(), app.as_str());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if let Some(i) = ui::segmented(ui, &["Отнести к группе", "Не учитывать"], Some(self.fix_drop as usize)) {
+                self.fix_drop = i == 1;
+            }
+            ui.add_space(6.0);
+            if !self.fix_drop {
+                if let Some(g) = ui::group_picker(ui, "fix_group", &mut self.fix_group, &self.picks, 320.0, few) {
+                    self.fix_group = g;
+                }
+            }
+            ui.add_space(6.0);
+            let span = self.fix_span();
+            match &span {
+                Ok((s, e)) => {
+                    let ms: i64 = segs.iter().filter(|g| self.fix_exe.is_empty() || g.exe == self.fix_exe)
+                        .map(|g| (g.e.min(*e) - g.s.max(*s)).max(0)).sum();
+                    ui.label(RichText::new(format!("Сейчас в этом промежутке учтено {}.", hm0(ms))).font(ui::font(12.5))
+                        .color(p.weak));
+                }
+                Err(t) => {
+                    ui.label(RichText::new(*t).font(ui::font(12.5)).color(p.faint));
+                }
+            }
+            ui.add_space(4.0);
+            if ui::primary(ui, "Сохранить правку").clicked() {
+                let group = self.canon(&self.fix_group);
+                match span {
+                    Err(t) => self.status = format!("Правка не сохранена: {t}"),
+                    Ok(_) if !self.fix_drop && group.is_empty() => {
+                        self.status = "Правка не сохранена: выберите группу или «Не учитывать».".into();
+                    }
+                    Ok((s, e)) => acts.push(Act::AddFix(Fix {
+                        s, e, exe: self.fix_exe.clone(), group: if self.fix_drop { String::new() } else { group },
+                        made: time::now_ms(), cfg: self.cfg().id.clone(),
+                    })),
+                }
+            }
+        });
+        ui.add_space(12.0);
+        ui::card(ui, |ui| {
+            ui::card_head(ui, &format!("Учтено за {}", day_name(d)),
+                          "Как время считается сейчас, с правками. «Выбрать» подставляет промежуток и программу в форму.");
+            // neighbouring pieces of the same program, window and group are joined
+            let mut rows: Vec<attr::Seg> = Vec::new();
+            for g in &segs {
+                if let Some(l) = rows.last_mut() {
+                    if g.s - l.e <= 60_000 && l.exe == g.exe && l.file == g.file && l.group == g.group && l.how == g.how {
+                        l.e = g.e;
+                        continue;
+                    }
+                }
+                rows.push(g.clone());
+            }
+            if rows.is_empty() {
+                ui.label(RichText::new("В этот день записей нет.").color(p.faint));
+                return;
+            }
+            let fb = self.cfg().fallback.clone();
+            egui::Grid::new("fix_rows").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
+                for h in ["Время", "Программа", "Окно", "Группа", ""] {
+                    ui::caption(ui, h);
+                }
+                ui.end_row();
+                for g in rows.iter().filter(|g| g.e - g.s >= 30_000).take(300) {
+                    ui.label(RichText::new(format!("{}–{} · {}", hhmm(g.s), hhmm(g.e), hm0(g.e - g.s))).color(p.text));
+                    ui.label(RichText::new(&g.app).color(p.text));
+                    let file = if g.file.chars().count() > 40 { format!("{}…", g.file.chars().take(39).collect::<String>()) }
+                               else { g.file.clone() };
+                    ui.label(RichText::new(file).font(ui::font(12.5)).color(p.weak)).on_hover_text(&g.file);
+                    ui.horizontal(|ui| {
+                        if g.how == How::Off {
+                            ui.label(RichText::new(OFF_NAME).color(p.faint));
+                        } else if g.group == fb {
+                            ui.label(RichText::new(&fb).color(p.weak));
+                        } else {
+                            let (fg, bg) = if g.how == How::Fix { (p.accent, p.accent_soft) } else { (p.text, p.track) };
+                            ui::chip(ui, &g.group, fg, bg);
+                        }
+                        let how = how_short(g.how);
+                        if !how.is_empty() {
+                            ui.label(RichText::new(how).font(ui::font(12.0)).color(p.faint));
+                        }
+                    });
+                    if ui::secondary(ui, "Выбрать").clicked() {
+                        self.fix_from = hhmm(g.s);
+                        self.fix_to = if g.e >= time::local_midnight(d.add_days(1)) { "24:00".into() } else { hhmm(g.e) };
+                        self.fix_exe = g.exe.clone();
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(12.0);
+        ui::card(ui, |ui| {
+            ui::card_head(ui, "Сделанные правки", "Новые сверху. Где промежутки пересекаются, главнее позже сделанная.");
+            if self.fixes.is_empty() {
+                ui.label(RichText::new("Правок пока нет.").color(p.faint));
+                return;
+            }
+            let names: BTreeMap<&str, &str> = self.configs.iter().map(|c| (c.id.as_str(), c.name.as_str())).collect();
+            for (i, f) in self.fixes.iter().enumerate().rev() {
+                if i + 1 < self.fixes.len() {
+                    ui::hline(ui);
+                }
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(self.fix_text(f)).color(if f.drops() { p.bad } else { p.text }));
+                        let other = if f.cfg != self.cfg().id && !f.group.is_empty() {
+                            format!(" · сделана в конфиге «{}»", names.get(f.cfg.as_str()).copied().unwrap_or("удалён"))
+                        } else { String::new() };
+                        ui.label(RichText::new(format!("сделана {}{other}", when(f.made))).font(ui::font(12.0)).color(p.faint));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui::secondary(ui, "Отменить").clicked() {
+                            acts.push(Act::RemoveFix(i));
+                        }
+                    });
+                });
+            }
+        });
+        self.acts.extend(acts);
+    }
+
+    fn tab_focus(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let st = focus::Settings::load();
+        let today = time::today();
+        let (hist, now) = focus::goals(&self.focus, &st, today);
+        let (lo, hi) = match self.day { Some(d) => (d, d), None => (self.from, self.to) };
+        let list: Vec<&Session> = self.focus.iter().filter(|x| (lo..=hi).contains(&x.day())).rev().collect();
+        let full = list.iter().filter(|x| x.full()).count();
+        let work: i64 = list.iter().map(|x| x.work_ms).sum();
+        ui.columns(4, |c| {
+            ui::tile(&mut c[0], "Сегодня", &format!("{} из {}", now.done, now.goal), "полных сессий, цель дня", p.accent);
+            ui::tile(&mut c[1], "Сессий", &list.len().to_string(), &format!("полных: {full}"), p.ok);
+            ui::tile(&mut c[2], "Время в сессиях", &hm0(work), "без пауз", p.warn);
+            let sub = if st.step_days == 0 { "цель не меняется".to_string() }
+                      else { format!("цель +1 после {} дн. подряд", st.step_days) };
+            ui::tile(&mut c[3], "Дней с целью подряд", &now.met_in_row.to_string(), &sub, OFF_COLOR);
+        });
+        ui.add_space(12.0);
+        let one_day = lo == hi;
+        let mut open = false;
+        let mut acts = Vec::new();
+        let (mut edit, mut delete) = (self.sess_edit.clone(), self.sess_delete);
+        ui::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 190.0).max(200.0));
+                    ui::card_head(ui, &self.for_day("Сессии таймера"),
+                                  "Сессия с площадкой или группой забирает время окон без своей группы (браузер, почта…). \
+                                   «Изменить» исправляет группу и пометку, «Удалить» убирает сессию, записанную по ошибке.");
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    open = ui::primary(ui, "◔ Открыть таймер").clicked();
+                });
+            });
+            if list.is_empty() {
+                ui.label(RichText::new("За этот период сессий нет.").color(p.weak));
+                return;
+            }
+            let segs = self.report.as_ref().map(|r| r.segs.as_slice()).unwrap_or(&[]);
+            let few = self.configs.get(self.active).map(|c| c.groups.len()).unwrap_or(0);
+            let (picks, edit, delete) = (&self.picks, &mut edit, &mut delete);
+            egui::Grid::new("focus_grid").striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
+                for h in ["Когда", "Работа", "Площадка / группа", "Пометка", "Программы в это время", ""] {
+                    ui::caption(ui, h);
+                }
+                ui.end_row();
+                for x in &list {
+                    let when = format!("{}{}–{}", if one_day { String::new() } else { format!("{} ", dm(x.day())) },
+                                       &time::clock(x.s)[..5], &time::clock(x.e)[..5]);
+                    ui.label(RichText::new(when).color(p.text));
+                    let (mark, hint) = if x.full() { ("✓", "полная сессия: идёт в цель") }
+                                       else { ("◔", "остановлена раньше: в цель не идёт") };
+                    ui.label(RichText::new(format!("{mark} {}", hm0(x.work_ms))).font(sb(14.0)).color(p.text)).on_hover_text(hint);
+                    if let Some((s0, g, n)) = edit.as_mut().filter(|e| e.0 == x.s) {
+                        let s0 = *s0;
+                        if let Some(v) = ui::group_picker(ui, &format!("sess_group_{s0}"), g, picks, 200.0, few) {
+                            *g = v;
+                        }
+                        ui.add(ui::text_edit(n, 220.0, "пометка"));
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            if ui::primary(ui, "Сохранить").clicked() {
+                                acts.push(Act::EditSession(s0, g.clone(), n.clone()));
+                            }
+                            if ui::secondary(ui, "Отмена").clicked() {
+                                acts.push(Act::SessCancel);
+                            }
+                        });
+                        ui.end_row();
+                        continue;
+                    }
+                    if x.group.is_empty() {
+                        ui.label(RichText::new("—").color(p.weak));
+                    } else {
+                        ui::chip(ui, &x.group, p.accent, p.accent_soft);
+                    }
+                    let note = if x.note.chars().count() > 48 { format!("{}…", x.note.chars().take(47).collect::<String>()) }
+                               else if x.note.is_empty() { "—".to_string() } else { x.note.clone() };
+                    ui.label(RichText::new(note).color(p.text)).on_hover_text(&x.note);
+                    let mut apps: BTreeMap<&str, i64> = BTreeMap::new();
+                    for sg in segs.iter().filter(|sg| sg.e > x.s && sg.s < x.e) {
+                        *apps.entry(sg.app.as_str()).or_insert(0) += sg.e.min(x.e) - sg.s.max(x.s);
+                    }
+                    let mut apps: Vec<(&str, i64)> = apps.into_iter().filter(|a| a.1 >= 30_000).collect();
+                    apps.sort_by_key(|a| -a.1);
+                    let text = apps.iter().take(3).map(|(a, ms)| format!("{a} {}", hm0(*ms))).collect::<Vec<_>>().join(" · ");
+                    ui.label(RichText::new(if text.is_empty() { "—".to_string() } else { text }).font(ui::font(12.5)).color(p.weak));
+                    ui.horizontal(|ui| {
+                        if *delete == Some(x.s) {
+                            ui.label(RichText::new("Удалить сессию?").color(p.bad));
+                            if ui::danger(ui, "Да, удалить").clicked() {
+                                acts.push(Act::DeleteSession(x.s));
+                            }
+                            if ui::secondary(ui, "Отмена").clicked() {
+                                *delete = None;
+                            }
+                        } else {
+                            if ui::secondary(ui, "Изменить").clicked() {
+                                *edit = Some((x.s, x.group.clone(), x.note.clone()));
+                                *delete = None;
+                            }
+                            if ui::ghost(ui, "🗑", "Удалить сессию: время перестанет идти в её группу и в цель дня").clicked() {
+                                *delete = Some(x.s);
+                                *edit = None;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        (self.sess_edit, self.sess_delete) = (edit, delete);
+        if open {
+            acts.push(Act::OpenTimer);
+        }
+        self.acts.extend(acts);
+        if !hist.is_empty() {
+            ui.add_space(12.0);
+            ui::card(ui, |ui| {
+                ui::card_head(ui, "Цель по дням", "Последние дни с сессиями: полные сессии и цель того дня.");
+                egui::Grid::new("goal_grid").striped(true).spacing([28.0, 6.0]).show(ui, |ui| {
+                    for g in hist.iter().rev().take(14) {
+                        ui.label(RichText::new(format!("{} {}", dm(g.day), WD[g.day.weekday() as usize])).color(p.text));
+                        ui.label(RichText::new(format!("{} из {}", g.done, g.goal)).font(sb(14.0)).color(p.text));
+                        let (t, c) = if g.done >= g.goal { ("✓ цель выполнена", p.ok) } else { ("не выполнена", p.weak) };
+                        ui.label(RichText::new(t).color(c));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+    }
+
     fn tab_details(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let cfg = self.cfg();
         let nb = &cfg.numbers;
-        let names = [(How::Manual, "текущая группа (выбрана вручную)".to_string()),
+        let names = [(How::Fix, "правка (исправлено вручную)".to_string()),
+                     (How::Manual, "текущая группа (выбрана вручную)".to_string()),
+                     (How::Focus, "сессия таймера (окна без своей группы)".to_string()),
                      (How::FileRule, "правило «Файл»".to_string()),
                      (How::TitleRule, "правило «В заголовке»".to_string()),
                      (How::AppRule, "правило «Программа»".to_string()),
@@ -2147,18 +2922,66 @@ impl eframe::App for View {
             }
         }
         ui.ctx().request_repaint_after(Duration::from_secs(REFRESH_S));
+        self.updater.tick(self.view.updates, self.started);
+        let ph = self.updater.phase();
+        if ph != self.upd_seen {
+            match &ph {
+                update::Phase::Failed(e) if self.upd_manual || !e.starts_with("Обновления не проверены") => {
+                    self.status = e.clone();
+                }
+                update::Phase::Installed(t, w) => {
+                    self.status = format!("Watchy {} установлен ({w}). «Перезапустить» внизу открывает новое окно.",
+                                          t.trim_start_matches('v'));
+                }
+                update::Phase::UpToDate(_) if self.upd_manual => {
+                    self.status = format!("Установлена последняя версия {}.", env!("CARGO_PKG_VERSION"));
+                }
+                _ => {}
+            }
+            if !matches!(ph, update::Phase::Checking) {
+                self.upd_manual = false;
+            }
+            self.upd_seen = ph.clone();
+        }
+        if matches!(ph, update::Phase::Checking | update::Phase::Installing(_)) {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        if self.close_now {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.sel.is_some() { self.clear_sel() } else { self.day = None }
         }
         let p = pal(ui);
-        egui::Panel::left("nav").resizable(false).exact_size(244.0)
-            .frame(egui::Frame::new().fill(p.side).inner_margin(Margin { left: 14, right: 14, top: 0, bottom: 0 }))
-            .show(ui, |ui| self.sidebar(ui));
-        egui::Panel::top("head").show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 0 }))
-            .show(ui, |ui| self.header(ui));
+        let dark = ui.visuals().dark_mode;
+        if dark != self.dark {
+            self.dark = dark;
+            if let Some(r) = self.report.take() {
+                self.recolor(&r);
+                self.report = Some(r);
+            }
+        }
+        if !self.visible(self.tab) {
+            self.tab = Tab::Overview;
+        }
+        egui::Panel::top("nav").show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.side).inner_margin(Margin { left: 16, right: 0, top: 0, bottom: 0 }))
+            .show(ui, |ui| self.nav(ui));
+        egui::Panel::bottom("status").show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.side).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 0 }))
+            .show(ui, |ui| self.status_bar(ui));
+        if self.timed() {
+            // the rail of the design code is 348 px; narrower with large text or a small window
+            let rail = if ui.ctx().content_rect().width() < 1150.0 { 280.0 } else { 348.0 };
+            egui::Panel::right("rail").resizable(false).exact_size(rail).show_separator_line(false)
+                .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 0, right: 16, top: 0, bottom: 0 }))
+                .show(ui, |ui| self.rail(ui));
+            egui::Panel::top("head").show_separator_line(false)
+                .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 16, right: 8, top: 0, bottom: 0 }))
+                .show(ui, |ui| self.header(ui));
+        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 20, top: 0, bottom: 0 }))
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 16, right: 8, top: 0, bottom: 0 }))
             .show(ui, |ui| {
                 let mut area = egui::ScrollArea::vertical().auto_shrink(false);
                 if let Some(y) = self.scroll_once.take() {
@@ -2166,6 +2989,9 @@ impl eframe::App for View {
                 }
                 area.show(ui, |ui| {
                     ui.set_max_width(ui.available_width() - 8.0);
+                    if !self.timed() {
+                        ui.add_space(12.0);
+                    }
                     match self.tab {
                         Tab::Overview => self.tab_overview(ui),
                         Tab::Groups => self.tab_groups(ui),
@@ -2174,11 +3000,16 @@ impl eframe::App for View {
                         Tab::Programs => self.tab_programs(ui),
                         Tab::Configs => self.tab_configs(ui),
                         Tab::Details => self.tab_details(ui),
+                        Tab::Focus => self.tab_focus(ui),
+                        Tab::Fixes => self.tab_fixes(ui),
+                        Tab::Settings => self.tab_settings(ui),
                     }
                     ui.add_space(24.0);
                 });
             });
         self.apply();
+        chrome::resize_edges(ui.ctx());
+        self.dwm.sync("Watchy", ui::mix(p.text, p.bg, 0.15));
     }
 }
 
@@ -2187,9 +3018,14 @@ fn icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--timer") {
+        return timer::run();
+    }
+    update::clean_old();
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 820.0]).with_min_inner_size([900.0, 600.0])
-            .with_title("Watchy").with_icon(icon()),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_min_inner_size([1040.0, 640.0])
+            .with_title("Watchy").with_icon(icon())
+            .with_decorations(false), // own title bar (`chrome`): the nav row with the window buttons
         ..Default::default()
     };
     eframe::run_native("watchy", opts, Box::new(|cc| {
@@ -2229,9 +3065,12 @@ mod tests {
         // the config colour wins; a group without one gets the same colour as in the editor
         let groups = vec![Group { name: "Работа".into(), color: Some([1, 2, 3]), rules: Vec::new() },
                           Group { name: "Игры".into(), color: None, rules: Vec::new() }];
-        let (m, _) = config_group_colors(&groups);
+        let (m, _) = config_group_colors(&groups, &standard_chart());
         assert_eq!(m["Работа"], Color32::from_rgb(1, 2, 3));
-        assert_eq!(m["Игры"], config_group_colors(&groups).0["Игры"]);
+        assert_eq!(m["Игры"], config_group_colors(&groups, &standard_chart()).0["Игры"]);
+        // colours for colour blindness leave the config's own colours out
+        let safe = ui::Chart { names: GROUP_COLORS[..3].to_vec(), fixed: Vec::new(), config_colors: false };
+        assert!(GROUP_COLORS[..3].contains(&config_group_colors(&groups, &safe).0["Работа"]));
     }
 
     #[test]
@@ -2288,5 +3127,30 @@ mod tests {
             _ => panic!(),
         }
         assert!(back.groups[0].rules.iter().any(|r| r.value == "game.exe"));
+    }
+
+    #[test]
+    fn times_and_notices() {
+        assert_eq!(parse_hm("9:30"), Some((9, 30)));
+        assert_eq!(parse_hm("09.05"), Some((9, 5)));
+        assert_eq!(parse_hm("930"), Some((9, 30)));
+        assert_eq!(parse_hm("1415"), Some((14, 15)));
+        assert_eq!(parse_hm("8"), Some((8, 0)));
+        assert_eq!(parse_hm("24:00"), Some((24, 0)));
+        assert_eq!(parse_hm("24:10"), None);
+        assert_eq!(parse_hm("9:75"), None);
+        assert_eq!(parse_hm("утро"), None);
+        assert!(is_error("Правка не сохранена: доступ запрещён"));
+        assert!(is_error("Последний конфиг удалить нельзя."));
+        assert!(!is_error("Правка сохранена: 18.11 чт 09:00–10:30, все программы → Игры."));
+        assert!(!is_error("Настройки вида сохранены."));
+    }
+
+    #[test]
+    fn simple_mode_tabs() {
+        let simple: Vec<&str> = TABS.iter().filter(|x| x.3).map(|x| x.1).collect();
+        assert_eq!(simple, ["Обзор", "Группы", "По дням", "Таймер", "Правка", "Настройки"]);
+        let keys: BTreeSet<&str> = TABS.iter().map(|x| x.2).collect();
+        assert_eq!(keys.len(), TABS.len());
     }
 }

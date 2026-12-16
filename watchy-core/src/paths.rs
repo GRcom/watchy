@@ -2,7 +2,9 @@
 //!
 //! Folder: env `WATCHY_DIR`; else a `data` folder next to the exe (portable install); else `%APPDATA%\Watchy`.
 //! Files: `programs.txt` (recording filter), `settings.txt` (key = value: `idle_s`, `poll_ms`, `active`),
-//! `log\YYYY-MM-DD.tsv`, `configs\<id>.json`, `state\<id>.current.tsv`, `watcher.log` (errors).
+//! `log\YYYY-MM-DD.tsv`, `configs\<id>.json`, `state\<id>.current.tsv`, `watcher.log` (errors), `timer.txt`,
+//! `focus.tsv` and `focus.run` (pomodoro timer, `focus`), `fixes.tsv` (corrections, `fixes`), `view.txt` (view
+//! settings of the windows, `prefs`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -44,6 +46,31 @@ pub fn configs_dir() -> PathBuf {
 
 pub fn current_file(config_id: &str) -> PathBuf {
     data_dir().join("state").join(format!("{config_id}.current.tsv"))
+}
+
+/// Settings of the pomodoro timer (`focus`).
+pub fn timer_file() -> PathBuf {
+    data_dir().join("timer.txt")
+}
+
+/// Work sessions of the pomodoro timer with their notes (`focus`).
+pub fn focus_file() -> PathBuf {
+    data_dir().join("focus.tsv")
+}
+
+/// The work session that runs now (`focus`).
+pub fn focus_run_file() -> PathBuf {
+    data_dir().join("focus.run")
+}
+
+/// Corrections of recorded time (`fixes`).
+pub fn fixes_file() -> PathBuf {
+    data_dir().join("fixes.tsv")
+}
+
+/// View settings of the windows (`prefs`).
+pub fn view_file() -> PathBuf {
+    data_dir().join("view.txt")
 }
 
 pub fn watcher_log() -> PathBuf {

@@ -1,0 +1,15 @@
+{
+  "formats": {
+    "ALPHA": {
+      "examples": [
+        {"site_id": "100200300", "ids": ["4711001"], "kundenkennung": "AB0001", "status": "in_work"},
+        {"site_id": "100200301", "ids": [], "kundenkennung": "AB0002", "status": "archive"}
+      ]
+    },
+    "BETA": {
+      "examples": [
+        {"site_id": "200300400", "ids": ["4711002", "200300400"], "kundenkennung": "", "status": "archive"}
+      ]
+    }
+  }
+}

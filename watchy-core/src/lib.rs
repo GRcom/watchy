@@ -7,6 +7,7 @@
 //! Long spans are written in chunks (<= 30 s); readers only add durations.
 
 pub mod time;
+pub mod update;
 pub mod logfmt;
 pub mod paths;
 pub mod filter;
@@ -17,6 +18,9 @@ pub mod config;
 pub mod attr;
 pub mod win32;
 pub mod names;
+pub mod focus;
+pub mod fixes;
+pub mod prefs;
 
 /// Names of some common programs; other exes keep their file name without `.exe`.
 const KNOWN: [(&str, &str); 24] = [

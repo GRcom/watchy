@@ -1,0 +1,39 @@
+{
+  "watchy_config": 1,
+  "name": "Площадки",
+  "note": "Пример: время по площадкам (проектам) по номеру в имени файла. Номера — из списка проектов (projects.json) и из имён папок рабочих проектов. Учитываются все программы. Номер, главная программа и соседство — только в AutoCAD, Excel, FastStone и PDF-XChange; время остальных программ идёт в «без площадки» и видно по программам. Поменяйте пути в numbers.sources на свои.",
+  "scope": [],
+  "fallback": "без площадки",
+  "groups": [],
+  "numbers": {
+    "enabled": true,
+    "known_only": true,
+    "anchor_app": "acad.exe",
+    "anchor_minutes": 30,
+    "carry_minutes": 30,
+    "sources": [
+      {
+        "json": "C:/Projects/projects.json",
+        "items": "formats.*.examples",
+        "id": "site_id",
+        "aliases": [
+          "ids",
+          "kundenkennung"
+        ],
+        "tag": "*",
+        "prefer": {
+          "status": "in_work"
+        }
+      },
+      {
+        "folder": "C:/Projects/WIP"
+      }
+    ],
+    "apps": [
+      "acad.exe",
+      "excel.exe",
+      "fsviewer.exe",
+      "pdfxedit.exe"
+    ]
+  }
+}

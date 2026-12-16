@@ -10,7 +10,7 @@
 use std::io::Write;
 use watchy_core::filter::Filter;
 use watchy_core::logfmt::{self, Rec};
-use watchy_core::{paths, time};
+use watchy_core::{paths, time, update};
 
 const CHUNK_MS: i64 = 30_000; // open spans are written at least every 30 s (data lost on a hard kill <= 30 s)
 const JUMP_MS: i64 = 5_000; // a longer gap between polls = sleep / hibernate / stall: spans end at their last poll
@@ -192,8 +192,17 @@ fn main() {
                                                           cfg.describe()) }]);
     let mut tr = Tracker::default();
     let mut n: u64 = 0;
+    // an update of this install folder asks the watcher to stop: the open spans are written first
+    let stop = std::env::current_exe().ok().and_then(|p| p.parent().and_then(|d| win32::Event::open(&update::stop_event_name(d))));
     loop {
         n += 1;
+        if stop.as_ref().is_some_and(|e| e.is_set()) {
+            let mut rest = Vec::new();
+            tr.flush_all(&mut rest, None);
+            rest.push(Rec::Start { t: time::now_ms(), text: "watchy-watcher stopped for an update".into() });
+            write(&rest);
+            return;
+        }
         if n % 5 == 0 && cfg.changed() {
             cfg = Config::load();
             write(&[Rec::Start { t: time::now_ms(), text: format!("settings {}", cfg.describe()) }]);

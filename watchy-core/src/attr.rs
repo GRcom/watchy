@@ -1,20 +1,27 @@
 //! Window time -> groups of one config.
 //!
-//! Pipeline: log records -> window segments (flood 2 s, AFK removed) -> cut at current-group changes -> one group per
-//! segment, rules in this order:
-//! 1. not in the config's scope -> `Off` (counted as a program only, group "");
+//! Pipeline: log records -> window segments (flood 2 s, AFK removed) -> cut at current-group and timer changes -> one
+//! group per segment, rules in this order:
+//! 1. not in the config's scope -> `Off` (counted as a program only, group ""), unless a timer session with a group
+//!    runs (rule 4);
 //! 2. current group set in the window -> `Manual`;
 //! 3. a group rule: file, title, app -> `FileRule`, `TitleRule`, `AppRule`;
-//! 4. groups by number (if on): the main program's window with a group within ±anchor minutes -> `Anchor` (most time
+//! 4. a window without a group of its own (no rule, no number) while a timer session with a group runs -> `Focus`
+//!    (`focus_group`: the session's group must be a group of the config, or a number when the config splits by
+//!    numbers);
+//! 5. groups by number (if on): the main program's window with a group within ±anchor minutes -> `Anchor` (most time
 //!    in the window, then the nearest); the window's own number -> `Number`; the previous window with a group within
 //!    carry minutes -> `Carry`;
-//! 5. the config's fallback group -> `None`.
+//! 6. the config's fallback group -> `None`.
 //! The main program's own group is its rule group, else its number, so a drawing without a number that has a file rule
 //! still pulls the windows near it into its group.
+//! Over all of that, the user's corrections (`fixes`): a corrected span goes to the group of the correction (`Fix`) or
+//! is left out.
 
 use crate::config::{Config, RuleKind};
+use crate::fixes::{self, Fix};
 use crate::logfmt::Rec;
-use crate::numbers::NumberIndex;
+use crate::numbers::{self, NumberIndex};
 use crate::state::{self, current_at};
 use crate::time::{split_days, split_hours, Date};
 use crate::app_label;
@@ -24,7 +31,9 @@ pub const FLOOD_MS: i64 = 2_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum How {
+    Fix,
     Manual,
+    Focus,
     FileRule,
     TitleRule,
     AppRule,
@@ -36,11 +45,13 @@ pub enum How {
 }
 
 impl How {
-    pub const ALL: [How; 9] = [How::Manual, How::FileRule, How::TitleRule, How::AppRule, How::Anchor, How::Number,
-                               How::Carry, How::None, How::Off];
+    pub const ALL: [How; 11] = [How::Fix, How::Manual, How::Focus, How::FileRule, How::TitleRule, How::AppRule,
+                                How::Anchor, How::Number, How::Carry, How::None, How::Off];
     pub fn key(self) -> &'static str {
         match self {
+            How::Fix => "fix",
             How::Manual => "current",
+            How::Focus => "focus",
             How::FileRule => "file",
             How::TitleRule => "title",
             How::AppRule => "app",
@@ -181,8 +192,61 @@ pub fn split_at(segs: Vec<Seg>, points: &[i64]) -> Vec<Seg> {
     out
 }
 
-/// Assigns the group of every segment (rules in the module docs). Segments come back sorted by start.
-pub fn assign(segs: &mut [Seg], cfg: &Config, idx: &NumberIndex, current: &[(i64, String)]) {
+/// Group of a timer session in this config: a group of the config by name, else (the config splits by numbers) the
+/// group of that number or code (an alias resolves to its group). None: the session does not touch this config.
+pub fn focus_group(cfg: &Config, idx: &NumberIndex, g: &str) -> Option<String> {
+    let g = g.trim();
+    if g.is_empty() {
+        None
+    } else if cfg.groups.iter().any(|x| x.name == g) {
+        Some(g.to_string())
+    } else if cfg.numbers.enabled {
+        numbers::usable(g).map(|t| idx.resolve(&t).unwrap_or(t))
+    } else {
+        None
+    }
+}
+
+/// Timer sessions of this config: (start, end, group) with the group resolved by `focus_group`, others dropped.
+pub fn focus_of(cfg: &Config, idx: &NumberIndex, focus: &[(i64, i64, String)]) -> Vec<(i64, i64, String)> {
+    focus.iter().filter_map(|(s, e, g)| focus_group(cfg, idx, g).map(|g| (*s, *e, g))).collect()
+}
+
+/// Group of a correction in this config: as written in the config it was made in; in another config only one of its
+/// groups or a number it splits by. None: the correction does not touch this config.
+pub fn fix_group(cfg: &Config, idx: &NumberIndex, f: &Fix) -> Option<String> {
+    let g = f.group.trim();
+    if f.cfg == cfg.id && !g.is_empty() { Some(g.to_string()) } else { focus_group(cfg, idx, g) }
+}
+
+/// Applies the corrections to assigned segments: a corrected piece gets the correction's group (`Fix`) or is
+/// dropped. The segments must be cut at the corrections' points already.
+pub fn apply_fixes(segs: Vec<Seg>, cfg: &Config, idx: &NumberIndex, fixes: &[Fix]) -> Vec<Seg> {
+    if fixes.is_empty() {
+        return segs;
+    }
+    segs.into_iter().filter_map(|mut sg| {
+        match fixes::at(fixes, &sg.exe, sg.s) {
+            Some(f) if f.drops() => None,
+            Some(f) => {
+                if let Some(g) = fix_group(cfg, idx, f) {
+                    sg.group = g;
+                    sg.how = How::Fix;
+                }
+                Some(sg)
+            }
+            None => Some(sg),
+        }
+    }).collect()
+}
+
+fn focus_at(focus: &[(i64, i64, String)], t: i64) -> Option<&str> {
+    focus.iter().rev().find(|x| x.0 <= t && t < x.1).map(|x| x.2.as_str())
+}
+
+/// Assigns the group of every segment (rules in the module docs). Segments come back sorted by start. `focus`: timer
+/// sessions already resolved for this config (`focus_of`).
+pub fn assign(segs: &mut [Seg], cfg: &Config, idx: &NumberIndex, current: &[(i64, String)], focus: &[(i64, i64, String)]) {
     segs.sort_by_key(|x| x.s);
     let nb = &cfg.numbers;
     for sg in segs.iter_mut() {
@@ -212,6 +276,10 @@ pub fn assign(segs: &mut [Seg], cfg: &Config, idx: &NumberIndex, current: &[(i64
     let mut last: Option<(String, i64)> = None;
     for sg in segs.iter_mut() {
         if sg.how == How::Off {
+            if let Some(f) = focus_at(focus, sg.s) {
+                sg.group = f.to_string();
+                sg.how = How::Focus;
+            }
             continue;
         }
         if let Some(c) = current_at(current, sg.s) {
@@ -219,6 +287,9 @@ pub fn assign(segs: &mut [Seg], cfg: &Config, idx: &NumberIndex, current: &[(i64
             sg.how = How::Manual;
         } else if matches!(sg.how, How::FileRule | How::TitleRule | How::AppRule) {
             sg.group = sg.own.clone();
+        } else if let Some(f) = focus_at(focus, sg.s).filter(|_| sg.own.is_empty()) {
+            sg.group = f.to_string();
+            sg.how = How::Focus;
         } else {
             let numbered = nb.applies(&sg.exe);
             let mut found: Option<String> = None;
@@ -254,7 +325,7 @@ pub fn assign(segs: &mut [Seg], cfg: &Config, idx: &NumberIndex, current: &[(i64
                 sg.how = How::None;
             }
         }
-        if sg.how != How::None && sg.how != How::Carry {
+        if !matches!(sg.how, How::None | How::Carry | How::Focus) {
             last = Some((sg.group.clone(), sg.e));
         }
     }
@@ -291,8 +362,10 @@ pub struct Report {
     pub hours: BTreeMap<HourKey, i64>,
 }
 
-/// Whole pipeline for local days [from, to].
-pub fn build(recs: &[Rec], cfg: &Config, idx: &NumberIndex, current: &[(i64, String)], from: Date, to: Date) -> Report {
+/// Whole pipeline for local days [from, to]. `focus`: timer sessions with a group (`focus::intervals`), any config.
+/// `fixes`: the user's corrections (`fixes::load`).
+pub fn build(recs: &[Rec], cfg: &Config, idx: &NumberIndex, current: &[(i64, String)], focus: &[(i64, i64, String)],
+             fixes: &[Fix], from: Date, to: Date) -> Report {
     let lo = crate::time::local_midnight(from);
     let hi = crate::time::local_midnight(to.add_days(1));
     let nb = &cfg.numbers;
@@ -300,9 +373,14 @@ pub fn build(recs: &[Rec], cfg: &Config, idx: &NumberIndex, current: &[(i64, Str
     let (win, afk) = split_records(recs);
     let active = active_from_afk(&afk, lo - pad, hi + pad);
     let segs = window_segments(&win, &active, lo - pad, hi + pad);
-    let points: Vec<i64> = current.iter().map(|x| x.0).collect();
+    let focus = focus_of(cfg, idx, focus);
+    let mut points: Vec<i64> = current.iter().map(|x| x.0).chain(focus.iter().flat_map(|x| [x.0, x.1]))
+        .chain(fixes::points(fixes)).collect();
+    points.sort();
+    points.dedup();
     let mut segs = split_at(segs, &points);
-    assign(&mut segs, cfg, idx, current);
+    assign(&mut segs, cfg, idx, current, &focus);
+    let segs = apply_fixes(segs, cfg, idx, fixes);
     let segs: Vec<Seg> = segs.into_iter().filter(|x| x.e > lo && x.s < hi)
         .map(|mut x| { x.s = x.s.max(lo); x.e = x.e.min(hi); x }).collect();
     let totals = totals(&segs);
@@ -371,7 +449,7 @@ mod tests {
                         seg(lt(11, 20), lt(11, 25), "fsviewer.exe", "IMG_0269.JPG")];
         let run = |v: &Vec<Seg>, anchor: i64| {
             let mut v = v.clone();
-            assign(&mut v, &numbers_cfg(anchor), &idx, &[]);
+            assign(&mut v, &numbers_cfg(anchor), &idx, &[], &[]);
             v.iter().map(|x| (x.group.clone(), x.how, x.own.clone())).collect::<Vec<_>>()
         };
         assert_eq!(run(&base, 0), vec![("400500".into(), How::Number, "400500".into()),
@@ -406,13 +484,13 @@ mod tests {
         cfg.scope.clear();
         cfg.numbers.apps = vec!["acad.exe".into(), "fsviewer.exe".into()];
         let mut v = mixed.clone();
-        assign(&mut v, &cfg, &idx, &[]);
+        assign(&mut v, &cfg, &idx, &[], &[]);
         let got: Vec<(String, How)> = v.iter().map(|x| (x.group.clone(), x.how)).collect();
         assert_eq!(got, vec![("400500".into(), How::Anchor), ("без номера".into(), How::None),
                              ("400500".into(), How::Anchor)]);
         cfg.numbers.apps.clear();
         let mut v = mixed;
-        assign(&mut v, &cfg, &idx, &[]);
+        assign(&mut v, &cfg, &idx, &[], &[]);
         assert_eq!(v[1].how, How::Anchor);
     }
 
@@ -432,7 +510,7 @@ mod tests {
                         w(lt(11, 0), lt(11, 30), "chrome.exe", "Nachrichten - Google Chrome"),
                         Rec::Afk { s: lt(9, 50), e: lt(10, 0) }];
         let current = vec![(lt(11, 10), "Видео".to_string()), (lt(11, 20), String::new())];
-        let r = build(&recs, &cfg, &idx, &current, D, D);
+        let r = build(&recs, &cfg, &idx, &current, &[], &[], D, D);
         let get = |g: &str, how: How| r.totals.iter().filter(|(k, _)| k.1 == g && k.3 == how)
             .map(|(_, v)| *v).sum::<i64>() / 60_000;
         assert_eq!(get("Проект X", How::FileRule), 30); // the file rule beats the app rule of «Работа»
@@ -443,7 +521,7 @@ mod tests {
         assert_eq!(get("Видео", How::Manual), 10);
         // a config for one program only: the rest is out of scope
         cfg.scope = vec!["excel.exe".into()];
-        let r = build(&recs, &cfg, &idx, &[], D, D);
+        let r = build(&recs, &cfg, &idx, &[], &[], &[], D, D);
         let off: i64 = r.totals.iter().filter(|(k, _)| k.3 == How::Off).map(|(_, v)| *v).sum::<i64>() / 60_000;
         assert_eq!(off, 90);
         assert!(r.totals.keys().filter(|k| k.3 == How::Off).all(|k| k.1.is_empty()));
@@ -462,7 +540,7 @@ mod tests {
                         w(lt(11, 0), lt(12, 0), "acad.exe", "Autodesk AutoCAD 2026 - [400500_AP.dwg]"),
                         w(lt(12, 0), lt(12, 30), "PDFXEdit.exe", "Neubau_Mast - PDF-XChange Editor")];
         let current = vec![(lt(11, 30), "2003004".to_string()), (lt(12, 10), String::new())];
-        let r = build(&recs, &cfg, &idx, &current, D, D);
+        let r = build(&recs, &cfg, &idx, &current, &[], &[], D, D);
         let get = |g: &str, app: &str, how: How| r.totals.iter()
             .filter(|(k, _)| k.1 == g && k.2 == app && k.3 == how).map(|(_, v)| *v).sum::<i64>() / 60_000;
         assert_eq!(get("100200300", "AutoCAD", How::FileRule), 60); // drawing without a number, file rule
@@ -473,5 +551,76 @@ mod tests {
         assert_eq!(get("2003004", "PDF-XChange", How::Manual), 10); // 12:00-12:10 also over the file rule
         assert_eq!(get("100200300", "PDF-XChange", How::FileRule), 20); // 12:10-12:30 ended: the file rule again
         assert_eq!(r.totals.values().sum::<i64>() / 60_000, 210);
+    }
+
+    #[test]
+    fn timer_session_takes_windows_without_a_group() {
+        let idx = crate::numbers::tests::sample();
+        let cfg = numbers_cfg(30);
+        let w = |a: i64, b: i64, x: &str, t: &str| Rec::Win { s: a, e: b, exe: x.into(), title: t.into() };
+        let recs = vec![w(lt(9, 0), lt(9, 20), "chrome.exe", "Karte - Google Chrome"),
+                        w(lt(9, 20), lt(9, 40), "acad.exe", "Autodesk AutoCAD 2026 - [400500_Plan.dwg]"),
+                        w(lt(9, 40), lt(9, 50), "EXCEL.EXE", "Tabelle.xlsx - Excel"),
+                        w(lt(9, 50), lt(10, 10), "chrome.exe", "Karte - Google Chrome")];
+        // «KL0042» is an alias of 100200300: the session counts for that group
+        let focus = vec![(lt(9, 0), lt(10, 0), "KL0042".to_string())];
+        let r = build(&recs, &cfg, &idx, &[], &focus, &[], D, D);
+        let get = |g: &str, app: &str, how: How| r.totals.iter()
+            .filter(|(k, _)| k.1 == g && k.2 == app && k.3 == how).map(|(_, v)| *v).sum::<i64>() / 60_000;
+        assert_eq!(get("100200300", "Chrome", How::Focus), 20 + 10); // out of scope, but in the session
+        assert_eq!(get("400500", "AutoCAD", How::Anchor), 20); // a window with its own number keeps it
+        assert_eq!(get("100200300", "Excel", How::Focus), 10); // no number: the session beats the anchor drawing
+        assert_eq!(get("", "Chrome", How::Off), 10); // 10:00-10:10, the session is over
+        // without the session the Excel window goes to the drawing
+        let r0 = build(&recs, &cfg, &idx, &[], &[], &[], D, D);
+        assert!(r0.totals.keys().any(|k| k.1 == "400500" && k.2 == "Excel" && k.3 == How::Anchor));
+        // the current group set in the window still wins
+        let current = vec![(lt(9, 0), "2003004".to_string()), (lt(9, 10), String::new())];
+        let r = build(&recs, &cfg, &idx, &current, &focus, &[], D, D);
+        assert!(r.totals.iter().all(|(k, _)| k.3 != How::Manual || k.2 != "Chrome")); // Chrome is out of scope
+        assert!(r.totals.keys().any(|k| k.1 == "100200300" && k.2 == "Chrome" && k.3 == How::Focus));
+        // a config without numbers: a number session does not touch it, a session with one of its groups does
+        let mut named = Config::example();
+        named.scope = vec!["acad.exe".into()];
+        assert_eq!(focus_group(&named, &idx, "KL0042"), None);
+        assert_eq!(focus_group(&named, &idx, " Работа "), Some("Работа".to_string()));
+        assert_eq!(focus_group(&cfg, &idx, "Чертежи"), None); // not a number, not a group
+        assert_eq!(focus_group(&cfg, &idx, "7654321"), Some("7654321".to_string())); // an unknown number is its own group
+        let r = build(&recs, &named, &idx, &[], &focus, &[], D, D);
+        assert!(r.totals.keys().all(|k| k.3 != How::Focus));
+        let r = build(&recs, &named, &idx, &[], &[(lt(9, 0), lt(10, 0), "Работа".to_string())], &[], D, D);
+        assert_eq!(r.totals.iter().filter(|(k, _)| k.1 == "Работа" && k.3 == How::Focus).map(|(_, v)| *v).sum::<i64>()
+                   / 60_000, 60); // the whole hour: in this config no window has a group of its own
+    }
+
+    #[test]
+    fn corrections_move_or_drop_time() {
+        let idx = crate::numbers::tests::sample();
+        let mut cfg = numbers_cfg(30);
+        cfg.id = "work".into();
+        let w = |a: i64, b: i64, x: &str, t: &str| Rec::Win { s: a, e: b, exe: x.into(), title: t.into() };
+        let recs = vec![w(lt(9, 0), lt(10, 0), "acad.exe", "Autodesk AutoCAD 2026 - [400500_Plan.dwg]"),
+                        w(lt(10, 0), lt(10, 30), "telegram.exe", "Telegram")];
+        let fx = |s: i64, e: i64, exe: &str, g: &str, c: &str| Fix { s, e, exe: exe.into(), group: g.into(), made: 0,
+                                                                         cfg: c.into() };
+        let sum = |r: &Report, g: &str, how: How| r.totals.iter().filter(|(k, _)| k.1 == g && k.3 == how)
+            .map(|(_, v)| *v).sum::<i64>() / 60_000;
+        // 9:15-9:45 of every program goes to an alias of 100200300; Telegram 10:00-10:10 is not counted
+        let fixes = vec![fx(lt(9, 15), lt(9, 45), "", "KL0042", "other"), fx(lt(10, 0), lt(10, 10), "telegram.exe", "", "")];
+        let r = build(&recs, &cfg, &idx, &[], &[], &fixes, D, D);
+        assert_eq!(sum(&r, "100200300", How::Fix), 30);
+        assert_eq!(sum(&r, "400500", How::Anchor), 30);
+        let all: i64 = r.totals.values().sum::<i64>() / 60_000;
+        assert_eq!(all, 60 + 20);
+        // a later correction wins where they overlap; a name that is no group here counts only in its own config
+        let mut more = fixes.clone();
+        more.push(fx(lt(9, 30), lt(9, 40), "acad.exe", "Обучение", "work"));
+        more.push(fx(lt(9, 50), lt(9, 55), "acad.exe", "Обучение", "other"));
+        let r = build(&recs, &cfg, &idx, &[], &[], &more, D, D);
+        assert_eq!((sum(&r, "100200300", How::Fix), sum(&r, "Обучение", How::Fix)), (20, 10));
+        assert_eq!(sum(&r, "400500", How::Anchor), 30); // 9:50-9:55 from the other config left as it was
+        // without corrections the old picture is back
+        let r = build(&recs, &cfg, &idx, &[], &[], &[], D, D);
+        assert_eq!(sum(&r, "400500", How::Anchor), 60);
     }
 }
