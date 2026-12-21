@@ -21,7 +21,7 @@ pub fn parse_current(text: &str) -> Vec<(i64, String)> {
 }
 
 pub fn load_current(path: &Path) -> Vec<(i64, String)> {
-    std::fs::read_to_string(path).map(|t| parse_current(&t)).unwrap_or_default()
+    crate::logfmt::read_text(path).map(|t| parse_current(&t)).unwrap_or_default()
 }
 
 /// Current group at `t`, if one is set.

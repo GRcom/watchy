@@ -61,7 +61,7 @@ pub fn parse_all(text: &str) -> Vec<Fix> {
 }
 
 pub fn load_from(path: &Path) -> Vec<Fix> {
-    std::fs::read_to_string(path).map(|t| parse_all(&t)).unwrap_or_default()
+    crate::logfmt::read_text(path).map(|t| parse_all(&t)).unwrap_or_default()
 }
 
 pub fn load() -> Vec<Fix> {
@@ -133,5 +133,19 @@ mod tests {
         save_all_to(&path, &v[1..]).unwrap();
         assert_eq!(load_from(&path), v[1..]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window rewrites the file after a change: corrections lost while reading would be lost for good.
+    #[test]
+    fn a_broken_byte_keeps_the_other_corrections() {
+        let p = std::env::temp_dir().join(format!("watchy-fixes-byte-{}.tsv", std::process::id()));
+        let (a, b) = (fx(10, 20, "chrome.exe", "100200300"), fx(30, 40, "", "Обучение"));
+        let mut bytes = a.format().into_bytes();
+        bytes.extend_from_slice(b"X\t21\t22\t\xd0\n");
+        bytes.extend_from_slice(b.format().as_bytes());
+        std::fs::write(&p, bytes).unwrap();
+        let got = load_from(&p);
+        std::fs::remove_file(&p).unwrap();
+        assert!(got.contains(&a) && got.contains(&b), "{got:?}");
     }
 }

@@ -6,7 +6,7 @@
 //! (`tagName`, `assets[].url`). The asset is the one whose name ends with `ASSET_SUFFIX`.
 //! Without the API (a network that blocks or misroutes api.github.com) the tag comes from the redirect of
 //! `https://github.com/{REPO}/releases/latest`, the asset is `watchy-<version>-windows-x64.zip` of that tag and its
-//! SHA-256 an optional side file `<asset>.sha256`.
+//! SHA-256 a side file `<asset>.sha256`. A release without a SHA-256 is not installed.
 
 use serde_json::Value;
 

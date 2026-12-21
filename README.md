@@ -89,7 +89,7 @@ Folder: env `WATCHY_DIR`, else `data` next to the exe (portable), else `%APPDATA
 | `log\YYYY-MM-DD.tsv` | records: `W start end exe title`, `A start end` (away), `S time text`; times in epoch ms |
 | `programs.txt` | which programs are recorded: `*` = all, `-name.exe` = never, `name.exe` = this one |
 | `names.txt` | your names of programs, `exe = Name` (the same name for two programs counts them as one) |
-| `settings.txt` | `idle_s` (away after N seconds, default 180), `poll_ms` (default 1000), `active` (config) |
+| `settings.txt` | `idle_s` (away after N seconds, default 180), `poll_ms` (default 1000, 200–10000), `active` (config) |
 | `configs\<id>.json` | configs |
 | `state\<id>.current.tsv` | current group changes of a config |
 | `timer.txt` | timer settings: `work_min`, `short_min`, `long_min`, `long_every`, `goal_start`, `goal_max`, `step_days`, `on_top`, `sound`, `auto_break`, `auto_work`; `x`, `y` = where the user left the window (screen pixels, written when the timer closes; ignored when that place is off every screen) |
@@ -110,10 +110,11 @@ A release counts when its tag (`v0.3.0`) is newer than the running version.
 1. The release comes from the GitHub REST API through `curl.exe` of Windows. When api.github.com does not answer
    (some networks block it, or a `hosts` line sends it elsewhere), the tag comes from the redirect of
    `github.com/GRcom/watchy/releases/latest` and the zip from `…/releases/download/<tag>/watchy-<version>-windows-x64.zip`;
-   a side file `<zip>.sha256` on the release gives the checksum. A private repository is read through the GitHub CLI
+   the side file `<zip>.sha256` on the release gives the checksum. A private repository is read through the GitHub CLI
    with the user's own login (`gh release view`). Nothing about the user is sent (User-Agent `watchy-updater`).
-2. The zip is downloaded (curl, or `gh release download`), its size and SHA-256 are checked when known, `tar.exe`
-   unpacks it into `update\`.
+2. The zip is downloaded (curl, or `gh release download`), its size (when known) and SHA-256 are checked, `tar.exe`
+   unpacks it into `update\`. Without a SHA-256 (none on the release, or it did not download) nothing is installed; the
+   next check tries again.
 3. `watchy.exe` is renamed to `watchy.old.exe` (open windows and the timer keep running) and the new one is copied.
 4. A changed watcher is asked to stop through an event of its install folder; it writes its open spans and exits (a
    watcher older than 0.3 does not know the event and is ended after 5 s). The new watcher starts through Explorer,

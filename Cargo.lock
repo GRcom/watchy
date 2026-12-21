@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "watchy"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "eframe",
  "serde_json",
@@ -1948,14 +1948,14 @@ dependencies = [
 
 [[package]]
 name = "watchy-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "watchy-watcher"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "watchy-core",
 ]

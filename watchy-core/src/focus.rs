@@ -153,7 +153,7 @@ pub fn parse_sessions(text: &str) -> Vec<Session> {
 }
 
 pub fn load_from(path: &Path) -> Vec<Session> {
-    std::fs::read_to_string(path).map(|t| parse_sessions(&t)).unwrap_or_default()
+    crate::logfmt::read_text(path).map(|t| parse_sessions(&t)).unwrap_or_default()
 }
 
 pub fn load() -> Vec<Session> {
@@ -188,7 +188,7 @@ pub fn save_all(v: &[Session]) -> std::io::Result<()> {
 
 /// The running session (`focus.run`), if a timer left one.
 pub fn load_run_from(path: &Path) -> Option<Session> {
-    std::fs::read_to_string(path).ok().and_then(|t| t.lines().find_map(Session::parse))
+    crate::logfmt::read_text(path).ok().and_then(|t| t.lines().find_map(Session::parse))
 }
 
 pub fn load_run() -> Option<Session> {

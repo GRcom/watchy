@@ -164,7 +164,7 @@ fn latest_via_api() -> Result<Release, String> {
 }
 
 /// The latest release through the web pages of github.com (when api.github.com does not answer): the tag from the
-/// redirect of `/releases/latest`, the checksum from `<asset>.sha256` when the release has one.
+/// redirect of `/releases/latest`, the checksum from `<asset>.sha256` (without it `install_into` refuses the release).
 fn latest_via_web() -> Result<Release, String> {
     // github.com keeps serving an old redirect for the bare URL for a while after a release (seen 2026-12-16, despite
     // `Cache-Control: no-cache`); a changing query string gets the current one
@@ -173,7 +173,7 @@ fn latest_via_web() -> Result<Release, String> {
     let out = run(curl().args(["-o", "NUL", "-w", "%{redirect_url}", &url]))?;
     let tag = update::tag_from_redirect(&String::from_utf8_lossy(&out)).ok_or("на GitHub нет ни одного релиза")?;
     let mut r = update::release_from_tag(&tag);
-    if let Ok(b) = run(curl().args(["-L", "--fail", &format!("{}.sha256", r.url)])) {
+    if let Ok(b) = run(curl().args(["-L", "--fail", "--retry", "2", &format!("{}.sha256", r.url)])) {
         r.sha256 = update::parse_sha256_file(&String::from_utf8_lossy(&b));
     }
     Ok(r)
@@ -221,9 +221,10 @@ fn find_in(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|p| p.join(name)).find(|p| p.is_file())
 }
 
-/// Downloads, checks and puts the release into `dir`. `restart_watcher`: stop the running watcher of `dir` and start
-/// the new one (tests: false). Returns a line about the watcher.
+/// Downloads, checks and puts the release into `dir`; a release without a SHA-256 is refused. `restart_watcher`: stop
+/// the running watcher of `dir` and start the new one (tests: false). Returns a line about the watcher.
 pub fn install_into(r: &Release, dir: &Path, restart_watcher: bool) -> Result<String, String> {
+    let want = r.sha256.as_ref().ok_or("нет контрольной суммы файла (её нет в релизе или она не скачалась), файл не установлен")?;
     let work = dir.join("update");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("папка {}: {e}", work.display()))?;
@@ -240,10 +241,8 @@ pub fn install_into(r: &Release, dir: &Path, restart_watcher: bool) -> Result<St
     if r.size > 0 && bytes.len() as u64 != r.size {
         return Err(format!("файл скачался не целиком: {} из {} байт", bytes.len(), r.size));
     }
-    if let Some(want) = &r.sha256 {
-        if &update::sha256_hex(&bytes) != want {
-            return Err("контрольная сумма файла не совпала с GitHub, файл не установлен".into());
-        }
+    if &update::sha256_hex(&bytes) != want {
+        return Err("контрольная сумма файла не совпала с GitHub, файл не установлен".into());
     }
     let x = work.join("x");
     std::fs::create_dir_all(&x).map_err(|e| e.to_string())?;
@@ -346,7 +345,7 @@ mod tests {
     use super::*;
 
     /// A release zip on disk (file:// URL through curl.exe), installed into a scratch folder: the window program is
-    /// replaced and the old one kept as watchy.old.exe; a wrong checksum installs nothing.
+    /// replaced and the old one kept as watchy.old.exe; a wrong or missing checksum installs nothing.
     /// Network check against the real repository (run by hand: `cargo test -p watchy -- --ignored latest`).
     #[test]
     #[ignore]
@@ -384,6 +383,10 @@ mod tests {
                               url, size: bytes.len() as u64, sha256: Some("00".repeat(32)), via_gh: false };
         let e = install_into(&r, &inst, false).unwrap_err();
         assert!(e.contains("контрольная сумма"), "{e}");
+        assert_eq!(std::fs::read(inst.join("watchy.exe")).unwrap(), b"old main");
+        r.sha256 = None;
+        let e = install_into(&r, &inst, false).unwrap_err();
+        assert!(e.contains("нет контрольной суммы"), "{e}");
         assert_eq!(std::fs::read(inst.join("watchy.exe")).unwrap(), b"old main");
         r.sha256 = Some(update::sha256_hex(&bytes));
         assert_eq!(install_into(&r, &inst, false).unwrap(), "watcher не менялся");

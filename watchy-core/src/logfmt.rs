@@ -73,6 +73,12 @@ pub fn parse(line: &str) -> Option<Rec> {
     }
 }
 
+/// Text of a record file. A broken byte (hard power-off in the middle of a write) becomes U+FFFD and costs its line at
+/// most; `read_to_string` would refuse the whole file.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 pub fn file_name(d: Date) -> String {
     format!("{d}.tsv")
 }
@@ -82,7 +88,7 @@ pub fn read_range(dir: &Path, from: Date, to: Date) -> Vec<Rec> {
     let mut out = Vec::new();
     let mut d = from.add_days(-1);
     while d <= to.add_days(1) {
-        if let Ok(text) = std::fs::read_to_string(dir.join(file_name(d))) {
+        if let Ok(text) = read_text(&dir.join(file_name(d))) {
             out.extend(text.lines().filter_map(parse));
         }
         d = d.add_days(1);
@@ -125,5 +131,19 @@ mod tests {
         assert_eq!(read_range(&dir, d, d).len(), 3);
         assert_eq!(read_range(&dir, d.add_days(3), d.add_days(3)).len(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_byte_keeps_the_day() {
+        let dir = std::env::temp_dir().join(format!("tlcore-byte-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = Date::new(2026, 12, 2);
+        // a title cut inside a letter, then zeros and a record in one line (as seen after a power-off)
+        std::fs::write(dir.join(file_name(d)),
+                       b"W\t1\t2\tx.exe\ta\nW\t3\t4\tx.exe\t\xd0\n\0\0\0S\t5\tstart\nW\t6\t7\tx.exe\tb\n").unwrap();
+        let got = read_range(&dir, d, d);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let win = |s, e, t: &str| Rec::Win { s, e, exe: "x.exe".into(), title: t.into() };
+        assert_eq!(got, vec![win(1, 2, "a"), win(3, 4, "\u{fffd}"), win(6, 7, "b")]);
     }
 }

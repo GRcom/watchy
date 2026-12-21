@@ -14,6 +14,7 @@ use watchy_core::{paths, time, update};
 
 const CHUNK_MS: i64 = 30_000; // open spans are written at least every 30 s (data lost on a hard kill <= 30 s)
 const JUMP_MS: i64 = 5_000; // a longer gap between polls = sleep / hibernate / stall: spans end at their last poll
+const JUMP_POLLS: i64 = 3; // with a slow `poll_ms` the gap must also be longer than this many polls
 
 struct Span {
     start: i64,
@@ -32,6 +33,8 @@ pub struct Tracker {
     win: Option<WinSpan>,
     afk: Option<Span>,
     prev: Option<i64>,
+    /// poll interval (`poll_ms`)
+    pub poll_ms: i64,
 }
 
 impl Tracker {
@@ -40,7 +43,7 @@ impl Tracker {
     pub fn tick(&mut self, now: i64, idle_ms: i64, idle_limit_ms: i64, fg: Option<(String, String)>) -> Vec<Rec> {
         let mut out = Vec::new();
         if let Some(p) = self.prev {
-            if now - p > JUMP_MS || now < p {
+            if now - p > JUMP_MS.max(JUMP_POLLS * self.poll_ms) || now < p {
                 self.flush_all(&mut out, None);
             }
         }
@@ -208,6 +211,7 @@ fn main() {
             write(&[Rec::Start { t: time::now_ms(), text: format!("settings {}", cfg.describe()) }]);
         }
         let fg = win32::foreground().filter(|(exe, _)| cfg.filter.allows(exe));
+        tr.poll_ms = cfg.poll_ms as i64;
         let recs = tr.tick(time::now_ms(), win32::idle_ms(), cfg.idle_ms, fg);
         write(&recs);
         std::thread::sleep(std::time::Duration::from_millis(cfg.poll_ms));
@@ -273,5 +277,16 @@ mod tests {
                                  (3_600_000, 0, fg("acad.exe", "a")), (3_601_000, 0, None)]);
         assert_eq!(out, vec![Rec::Win { s: 0, e: 1000, exe: "acad.exe".into(), title: "a".into() },
                              Rec::Win { s: 3_600_000, e: 3_601_000, exe: "acad.exe".into(), title: "a".into() }]);
+    }
+
+    /// The slowest allowed poll (10 s) records the work, and a sleep still ends the span at its last poll.
+    #[test]
+    fn slow_poll_records_and_sees_a_sleep() {
+        let mut tr = Tracker { poll_ms: 10_000, ..Default::default() };
+        let mut steps: Vec<_> = (0..=100).map(|i| (i * 10_000, 0, fg("acad.exe", "a"))).collect();
+        steps.push((3_600_000, 0, None));
+        let out = run(&mut tr, &steps);
+        let ms: i64 = out.iter().map(|r| match r { Rec::Win { s, e, .. } => e - s, _ => 0 }).sum();
+        assert_eq!(ms, 1_000_000);
     }
 }
